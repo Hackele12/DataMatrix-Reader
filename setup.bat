@@ -1,12 +1,12 @@
 @echo off
 :: Copyright (c) 2026 Alexandros Kremidas
 setlocal EnableExtensions
-title DataDetector v25 - Setup
+title DataDetector v30 - Setup
 cd /d "%~dp0"
 set "PYTHONUTF8=1"
 
 echo ============================================================
-echo  DataDetector v25 - Einrichtung
+echo  DataDetector v30 - Einrichtung
 echo  (c) 2026 Alexandros Kremidas
 echo ============================================================
 echo.
@@ -40,6 +40,23 @@ if not defined BASE_PY (
     exit /b 1
 )
 echo [INFO] Python-Laufzeit: %BASE_PY%
+
+:: Microsoft Visual C++ v14 Laufzeitbibliothek x64 fuer PyTorch, OpenCV, ONNX Runtime u.a.,
+:: auf frisch installierten PCs nicht vorhanden
+set "VC14_URL=https://aka.ms/vc14/vc_redist.x64.exe"
+set "SYS_DIR=%SystemRoot%\System32"
+:: Eine 32-Bit-cmd.exe sieht unter System32 nur die 32-Bit-DLLs, die 64-Bit-DLLs liegen fuer sie unter Sysnative
+if exist "%SystemRoot%\Sysnative\kernel32.dll" set "SYS_DIR=%SystemRoot%\Sysnative"
+set "VC14_MISSING="
+for %%D in (msvcp140 msvcp140_1 msvcp140_atomic_wait vcruntime140 vcruntime140_1) do if not exist "%SYS_DIR%\%%D.dll" set "VC14_MISSING=1"
+if defined VC14_MISSING (
+    echo [FEHLER] Auf diesem PC fehlt die Microsoft Visual C++ Laufzeitbibliothek v14 ^(x64^).
+    echo Bitte herunterladen, installieren und setup.bat danach erneut starten:
+    echo   %VC14_URL%
+    echo.
+    pause
+    exit /b 1
+)
 
 :: 1. Virtuelle Umgebung (defekte oder falsche Version, z.B. nach Verschieben des Ordners, wird neu erstellt)
 if exist ".venv\Scripts\python.exe" (
@@ -98,9 +115,12 @@ if defined OPENCV_PIN (
 
 :: 3. Pruefung
 echo [3/4] Pruefe Installation ...
-"%VENV_PY%" -c "import cv2, numpy, torch, ultralytics, easyocr, zxingcpp, onnxruntime, customtkinter, tkinter, setuptools; from pylibdmtx import pylibdmtx; import scanner; print('      OpenCV', cv2.__version__, '/ Torch', torch.__version__, '/ Ultralytics', ultralytics.__version__)"
+"%VENV_PY%" -c "import cv2, numpy, torch, ultralytics, easyocr, zxingcpp, onnxruntime, customtkinter, tkinter; import scanner; print('      OpenCV', cv2.__version__, '/ Torch', torch.__version__, '/ Ultralytics', ultralytics.__version__)"
 if errorlevel 1 (
     echo [FEHLER] Pruefung der Bibliotheken fehlgeschlagen - siehe Meldung oben.
+    echo Bei einer fehlenden DLL ^(WinError 126 oder "Could not find module"^) die aktuelle
+    echo Microsoft Visual C++ Laufzeitbibliothek v14 ^(x64^) installieren und setup.bat erneut starten:
+    echo   %VC14_URL%
     echo.
     pause
     exit /b 1
@@ -108,14 +128,30 @@ if errorlevel 1 (
 "%VENV_PY%" -c "from ids_peak import ids_peak; from ids_peak_ipl import ids_peak_ipl" >nul 2>&1
 if errorlevel 1 (
     echo [HINWEIS] IDS-Kamerabibliothek nicht ladbar. Fuer den Kamerabetrieb muss die
-    echo           Software "IDS peak" auf diesem PC installiert sein.
+    echo           Software "IDS peak" auf diesem PC installiert sein
+    echo           ^(Setup im Ordner Zusatzsoftware\IDS_peak^).
+)
+
+:: Verknuepfung mit Programmsymbol fuer genau diesen Ordner (eine .lnk enthaelt absolute Pfade)
+set "DD_DIR=%~dp0"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $d = $env:DD_DIR; $s = (New-Object -ComObject WScript.Shell).CreateShortcut($d + 'DataDetector.lnk'); $s.TargetPath = $d + 'Start_DataDetector.bat'; $s.WorkingDirectory = $d; $s.IconLocation = $d + 'assets\DataDetector.ico,0'; $s.Description = 'DataDetector starten'; $s.Save()" >nul 2>&1
+if errorlevel 1 (
+    echo [HINWEIS] Verknuepfung DataDetector konnte nicht erstellt werden.
+    set "START_WITH=Start_DataDetector.bat"
+) else (
+    set "START_WITH=der Verknuepfung DataDetector im Programmordner"
 )
 
 echo.
 echo [4/4] Setup erfolgreich abgeschlossen.
 echo.
-echo Programm starten mit Start_DataDetector.bat
+echo Programm starten mit %START_WITH%
 echo   Startfenster fuer DataMatrixReader, Benchmark und Log Analyzer
+echo.
+echo Weitere Werkzeuge:
+echo   Kamera_IP_setzen.bat         feste IP-Adresse einer IDS-Kamera einschreiben ^(MAC + IP^)
+echo   Zusatzsoftware\IDS_peak      Setup der Kamera-Software IDS peak
+echo   Zusatzsoftware\AutoLogon     automatische Windows-Anmeldung ^(Autologon64.exe^)
 echo.
 pause
 

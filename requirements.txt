@@ -1,7 +1,6 @@
 # Core dependencies for DataDetector v5
 opencv-python
 numpy
-pylibdmtx
 easyocr
 python-bidi
 ultralytics
@@ -12,5 +11,4 @@ customtkinter
 zxing-cpp
 onnx
 onnxruntime
-setuptools
 pystrich

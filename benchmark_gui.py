@@ -64,7 +64,7 @@ IMAGE_DIR = os.path.join(APP_DIR, "training_data")
 GROUND_TRUTH_PATH = os.path.join(APP_DIR, "ground_truth.json")
 REPORTS_DIR = os.path.join(APP_DIR, "benchmark_reports")
 BASELINE_PATH = os.path.join(APP_DIR, "benchmark_baseline.json")
-BENCHMARK_VERSION = "2.5.0"
+BENCHMARK_VERSION = "3.0.0"
 IMAGE_PATTERNS = ("*.jpg", "*.jpeg", "*.png", "*.bmp")
 MAX_LISTED_REPORTS = 30
 
@@ -594,7 +594,7 @@ def pipeline_steps(r: dict) -> list[tuple[str, str, str]]:
               f"{n} Box{'en' if n != 1 else ''} gefunden" if n else "Keine Box erkannt", "ok" if n else "fail")]
 
     dmtx = r.get("dmtx_result")
-    steps.append(("DataMatrix-Dekodierung (zxing / pylibdmtx)",
+    steps.append(("DataMatrix-Dekodierung (zxing / Modul-Decoder)",
                   f"Erkannt: {dmtx}" if dmtx else "Nicht dekodierbar", "ok" if dmtx else "fail"))
 
     ocr, partial = r.get("ocr_result"), r.get("ocr_partial")

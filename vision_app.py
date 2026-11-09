@@ -3,7 +3,9 @@
 vision_app.py — DataMatrixReader: Live-Ansicht, Scan und TCP-Trigger für eine oder mehrere IDS-Kameras.
 
 Jede Kamera hat einen eigenen Reiter. „Start Stream" verbindet die gewählte Kamera und öffnet den TCP-Port
-des Reiters (Kamera 1: 9500, Kamera 2: 9501, ...). Protokoll: "+" → STX <Code> CR LF EOT.
+des Reiters (Front: 9500, Back: 9501, ...). Protokoll: "+" → STX <Code> CR LF EOT.
+Kameras heißen nach Anlage und Position, z.B. „Kamera APS4-Front“. Die Anlage wählt man oben rechts aus den Unterordnern
+von plants_dir (U:\\WET-APS); Scan-Logs und Bilder liegen in <plants_dir>\\<Anlage>\\DataMatrixReader.
 Streams, die beim Beenden oder bei einem Absturz liefen, starten beim nächsten Programmstart automatisch und warten
 notfalls, bis die Kamera erreichbar ist; bricht die Verbindung ab, wird ohne Limit neu verbunden.
 Start über Start_DataDetector.bat (launcher.py) oder den Windows-Autostart (Schalter im Startfenster); der Watchdog
@@ -65,10 +67,11 @@ file_handler = RotatingFileHandler(
 file_handler.setFormatter(formatter)
 root_logger.addHandler(file_handler)
 
-# Stream Handler für Konsolenausgabe
-console_handler = logging.StreamHandler()
-console_handler.setFormatter(formatter)
-root_logger.addHandler(console_handler)
+# Konsolenausgabe nur im Terminal: versteckt unter dem Watchdog stünde sonst alles doppelt in vision_app.log
+if sys.stderr is not None and sys.stderr.isatty():
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    root_logger.addHandler(console_handler)
 
 logger = logging.getLogger(__name__)
 logger.info("========== APP START ==========")
@@ -108,21 +111,24 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 try:
     import scanner
     import yolo_detector
-    from scan_logger import ScanLogger, move_legacy_logs, resolve_log_directory
+    from scan_logger import (DEFAULT_PLANT, HORDE_SCAN_LIMIT, ScanLogger, camera_full_name, camera_name,
+                             count_horde_scan, list_plants, move_legacy_logs, plant_log_dir, plant_name, plants_dir,
+                             purge_old_images, read_image_retention_days, resolve_log_directory)
     logger.info("Scanner Modul geladen.")
 except Exception as e:
     logger.error(f"Scanner Importfehler: {e}")
     sys.exit(1)
 
 # --- App-Version ---
-APP_VERSION = "25.0"
+APP_VERSION = "30.0"
 CONFIG_FILE = "config.json"
-DEFAULT_LOG_DIR = r"U:\Temp\DataMatrixReader.logFiles"
-DEFAULT_TCP_PORT = 9500          # Kamera 1; jede weitere Kamera einen Port höher
+OLD_DEFAULT_LOG_DIR = r"U:\Temp\DataMatrixReader.logFiles"  # bis v25; jetzt <plants_dir>\<Anlage>\DataMatrixReader
+DEFAULT_TCP_PORT = 9500          # Front; jede weitere Kamera einen Port höher (Back: 9501)
 DEFAULT_CAMERA_SLOTS = 2
 RETRY_DELAY_S = 5.0              # Kamera nicht erreichbar: erste Minute alle 5 s neu versuchen,
 RETRY_DELAY_LONG_S = 30.0        # danach alle 30 s (weniger Log-Einträge), aber ohne aufzugeben
 LOG_DRIVE_WAIT_S = 60.0          # Autostart nach dem Hochfahren: so lange auf das Log-Laufwerk (z. B. U:) warten
+IMAGE_PURGE_INTERVAL_MS = 3600_000  # stündlich Bilder löschen, deren Scan älter als die Aufbewahrungsdauer ist
 TRAINING_DIR = "training_data"
 AUTO_TRAIN_DIR = "auto_training_data"
 AUTO_TRAIN_MAX = 1000            # Maximale Anzahl Auto-Training-Bilder (Festplattenschutz)
@@ -133,6 +139,10 @@ SCAN_TIMEOUT_S = 5.0             # längerer Scan (ab Trigger): Abbruch, Timeout
 FRAME_MAX_AGE_S = 2.0            # älteres Kamerabild beim TCP-Trigger = Kamera hängt, nicht auswerten
 TCP_KEEPALIVE_IDLE_MS = 30000    # tote TCP-Verbindung (SPS aus, Netz unterbrochen) nach ca. 30 s + 10 x 5 s erkennen
 TCP_KEEPALIVE_INTERVAL_MS = 5000
+AUTO_SCAN_STEADY_PASSES = 3      # Auto-Scan: Etikett 3 YOLO-Durchläufe (alle 0,5 s) in Folge an derselben Stelle
+AUTO_SCAN_REARM_PASSES = 10      # gescannte Stelle wieder frei nach 10 Durchläufen (ca. 5 s) ohne Erkennung = Horde weg
+TAB_ORDER = ("Back", "Front")    # Reiter von links nach rechts, weitere Kameras dahinter
+PLANT_PLACEHOLDER = "wählen …"   # Anlagen-Auswahl, solange config.json keine Anlage enthält
 
 # --- UI Styling (Light Theme) ---
 ctk.set_appearance_mode("Light")
@@ -199,7 +209,12 @@ def _new_camera_slot(slots: list[dict]) -> dict:
     number = len(slots) + 1
     port = max((slot["port"] for slot in slots), default=DEFAULT_TCP_PORT - 1) + 1
     exposure = {k: v for k, v in slots[0].items() if k.startswith(("last_", "auto_exposure"))} if slots else {}
-    return {"id": f"cam{number}", "name": f"Kamera {number}", "port": port, **exposure}
+    return {"id": f"cam{number}", "name": camera_name({}, number), "port": port, **exposure}
+
+
+def _tab_rank(slot: dict) -> int:
+    """Platz des Reiters nach TAB_ORDER; weitere Kameras dahinter in Config-Reihenfolge."""
+    return TAB_ORDER.index(slot["name"]) if slot["name"] in TAB_ORDER else len(TAB_ORDER)
 
 
 # Frühere Versionen speicherten diese Kamera-Einstellungen global (für alle Kameras), jetzt stehen sie pro Kamera
@@ -212,18 +227,24 @@ _CAMERA_OVERRIDABLE_KEYS = {"auto_scan", "save_all_scans", "auto_exposure_target
 
 def _clean_config(cfg: dict) -> dict:
     """
-    Config im aktuellen Format: oben nur allgemeine Werte (log_dir, Scan-Parameter), jede Kamera mit allen ihren
-    Einstellungen als Eintrag in "cameras" (mindestens zwei). Einträge früherer Versionen werden übernommen.
+    Config im aktuellen Format: oben nur allgemeine Werte (Anlagen-Ordner, Anlage, Scan-Parameter), jede Kamera mit
+    allen ihren Einstellungen als Eintrag in "cameras" (mindestens zwei). Einträge früherer Versionen werden
+    übernommen; die früheren Standardnamen „Kamera 1/2“ werden zu Front/Back, das frühere log_dir entfällt.
     """
     cfg = dict(cfg)
     slots = [dict(c) for c in cfg.pop("cameras", None) or [] if isinstance(c, dict)]
     while len(slots) < DEFAULT_CAMERA_SLOTS:
         slots.append({})
+    old_log_dir = cfg.pop("log_dir", None)
+    if old_log_dir and os.path.normcase(os.path.normpath(old_log_dir)) != os.path.normcase(OLD_DEFAULT_LOG_DIR):
+        logger.warning(f"config.json: log_dir '{old_log_dir}' wird nicht mehr verwendet; Logs kommen in den Ordner "
+                       f"der Anlage ({plant_log_dir(cfg)}).")
+    general = {"plants_dir": plants_dir(cfg), "plant": plant_name(cfg)}
     base_port = int(cfg.pop("tcp_port", DEFAULT_TCP_PORT))
     for number, slot in enumerate(slots, start=1):
         slot["id"] = slot.get("id") or f"cam{number}"  # leere ID würde ins Hauptverzeichnis loggen
-        slot["name"] = slot.get("name") or f"Kamera {number}"
-        slot["port"] = int(slot.get("port", base_port + number - 1))
+        slot["name"] = camera_name(slot, number)
+        slot["port"] = int(slot.get("port") or base_port + number - 1)  # leer (Release-Vorlage) = Standard-Port
         slot.pop("log_file", None)  # Log-Datei der früheren Netzwerk-Version, wird nicht mehr verwendet
 
     # Die Kamera der früheren Einzelkamera-Version ist Kamera 1
@@ -251,8 +272,8 @@ def _clean_config(cfg: dict) -> dict:
     for slot in slots:
         head = {key: slot.pop(key) for key in ("id", "name", "camera_ip", "port") if key in slot}
         cameras.append({**head, **slot})
-    cfg["cameras"] = cameras
-    return cfg
+    rest = {key: value for key, value in cfg.items() if key not in general}
+    return {**general, **rest, "cameras": cameras}
 
 
 def _load_clean_config() -> dict:
@@ -617,7 +638,7 @@ class CameraPanel(ctk.CTkFrame):
         self.app = app
         self._slot = slot  # Eintrag in config["cameras"]
         self.cam_id = slot["id"]
-        self.cam_name = slot["name"]
+        self.cam_name = app.camera_full_name(slot)  # z.B. APS4-Front
         self.tcp_port = tcp_port
         self.tab_name = tab_name
         self.visible = False  # nur der sichtbare Reiter zeichnet die Live-Ansicht
@@ -631,6 +652,8 @@ class CameraPanel(ctk.CTkFrame):
         self.active_serial: str | None = None  # Kamera, die gerade verbunden wird oder streamt
         self.grabber: IDSFrameGrabber | None = None
         self.scan_logger: ScanLogger | None = None  # wird beim ersten Stream-Start angelegt
+        self._logger_lock = threading.Lock()  # Stream-Start und Anlagenwechsel legen den Scan-Logger an
+        self._record_lock = threading.Lock()  # TCP-Scans werden nach der Antwort nacheinander gezählt und geloggt
         self._display_thread = None
         self._scan_running = False
         self._last_frame = None
@@ -638,11 +661,9 @@ class CameraPanel(ctk.CTkFrame):
         self._scan_counter = 0
         self._camera_map = {}  # Map: display_name -> serial
 
-        # --- Smart Auto-Scan (Präsenzerkennung) ---
+        # --- Auto-Scan (Präsenzerkennung über die YOLO-Durchläufe der Live-Ansicht) ---
         self.auto_scan_enabled = bool(self._setting("auto_scan", False))
-        self._presence_state = "EMPTY"  # "EMPTY" | "SCANNED"
-        self._presence_counter = 0
-        self._absence_counter = 0
+        self._reset_auto_scan()
 
         # --- YOLO Inferenz Throttling ---
         self._last_infer_time = 0.0
@@ -690,11 +711,12 @@ class CameraPanel(ctk.CTkFrame):
         self.sidebar.grid_propagate(False)
         self.sidebar.grid_rowconfigure(14, weight=1)
 
-        ctk.CTkLabel(
-            self.sidebar, text=self.cam_name,
+        self.header_label = ctk.CTkLabel(
+            self.sidebar, text=f"Kamera {self.cam_name}",
             font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold"),
             text_color=ACCENT
-        ).grid(row=0, column=0, padx=20, pady=(24, 2))
+        )
+        self.header_label.grid(row=0, column=0, padx=20, pady=(24, 2))
 
         ctk.CTkLabel(
             self.sidebar, text=f"DataMatrixReader v{APP_VERSION}",
@@ -860,7 +882,12 @@ class CameraPanel(ctk.CTkFrame):
         ctk.CTkLabel(
             self.result_panel, text="SCAN ERGEBNIS",
             font=ctk.CTkFont(size=10, weight="bold"), text_color=TXT_LIGHT
-        ).grid(row=0, column=0, columnspan=3, padx=16, pady=(10, 2), sticky="w")
+        ).grid(row=0, column=0, columnspan=2, padx=16, pady=(10, 2), sticky="w")
+
+        self.horde_label = ctk.CTkLabel(
+            self.result_panel, text="", font=ctk.CTkFont(size=13, weight="bold"), text_color=SUCCESS, anchor="e"
+        )
+        self.horde_label.grid(row=0, column=2, padx=(8, 16), pady=(10, 2), sticky="e")
 
         self.method_label = ctk.CTkLabel(
             self.result_panel, text="--",
@@ -946,6 +973,7 @@ class CameraPanel(ctk.CTkFrame):
 
     def _on_auto_scan_toggled(self):
         val = bool(self.auto_scan_switch.get())
+        self._reset_auto_scan()
         self.auto_scan_enabled = val
         self._store(auto_scan=val)
         logger.info(f"[{self.cam_name}] Auto-Scan Modus geändert: {val}")
@@ -974,6 +1002,9 @@ class CameraPanel(ctk.CTkFrame):
 
     def start_stream(self, autostart: bool = False):
         if self.stream_running or self._connecting:
+            return
+        if not self.app.config_data["plant"]:  # sonst lägen Logs und Scan-IDs ohne Anlage im Anlagen-Ordner
+            self._set_status("Erst Anlage wählen (oben rechts).", WARN)
             return
         if autostart:
             serial = self.saved_serial
@@ -1008,11 +1039,9 @@ class CameraPanel(ctk.CTkFrame):
                 self.after(0, lambda: self._set_status("Lade KI-Modell...", ACCENT))
             self.app.ensure_model()
 
-            if self.scan_logger is None:
-                # Eigener Log-Unterordner pro Kamera (der Log Analyzer zeigt ihn als Kamera an)
-                log_dir = self.app.ensure_log_dir(LOG_DRIVE_WAIT_S if autostart else 0.0, self._connect_cancel)
-                self.scan_logger = ScanLogger(log_dir=os.path.join(log_dir, self.cam_id),
-                                              save_all_scans=bool(self._setting("save_all_scans", False)))
+            with self._logger_lock:
+                if self.scan_logger is None:
+                    self.scan_logger = self._new_scan_logger(LOG_DRIVE_WAIT_S if autostart else 0.0)
 
             # 2) Kamera-Stream verbinden (nach einem Stromausfall sind Kamera und Netzwerk evtl. erst viel später da)
             attempt = 0
@@ -1049,6 +1078,32 @@ class CameraPanel(ctk.CTkFrame):
             return None
         self._configure_grabber(grabber)
         return grabber
+
+    def _new_scan_logger(self, wait_s: float) -> ScanLogger:
+        """Scan-Logger im eigenen Unterordner dieser Kamera (der Log Analyzer zeigt ihn als Kamera an)."""
+        log_dir = self.app.ensure_log_dir(wait_s, self._connect_cancel)
+        return ScanLogger(log_dir=os.path.join(log_dir, self.cam_id),
+                          save_all_scans=bool(self._setting("save_all_scans", False)), camera_name=self.cam_name)
+
+    def apply_plant(self):
+        """Nach einem Anlagenwechsel: neuer Kameraname; ein laufendes Scan-Log zieht in den Ordner der neuen Anlage."""
+        self.cam_name = self.app.camera_full_name(self._slot)
+        self.header_label.configure(text=f"Kamera {self.cam_name}")
+        if self.scan_logger is not None or self._connecting:
+            threading.Thread(target=self._reopen_scan_logger, daemon=True).start()
+
+    def _reopen_scan_logger(self):
+        with self._logger_lock:
+            old = self.scan_logger
+            if old is None:
+                return  # Stream-Start noch ohne Logger: der wird gleich mit der neuen Anlage angelegt
+            try:
+                self.scan_logger = self._new_scan_logger(0.0)
+            except Exception as e:
+                logger.error(f"[{self.cam_name}] Scan-Log der neuen Anlage konnte nicht angelegt werden: {e}")
+                return
+        old.save_session_summary()
+        logger.info(f"[{self.cam_name}] Scan-Log jetzt in {os.path.join(self.app.log_base_dir, self.cam_id)}")
 
     def _configure_grabber(self, grabber: IDSFrameGrabber):
         """Übernimmt Belichtung, Gain und Auto-Exposure-Parameter dieser Kamera aus der Config."""
@@ -1292,7 +1347,8 @@ class CameraPanel(ctk.CTkFrame):
             if index == extra_frames or grabber is None or time.perf_counter() > deadline \
                     or (cancellation_check and cancellation_check()):
                 break
-            frame, frame_time = self._wait_next_frame(grabber, frame_time)
+            with scanner.timing.stage("frame_wait"):
+                frame, frame_time = self._wait_next_frame(grabber, frame_time)
             if frame is None:
                 break
 
@@ -1315,24 +1371,26 @@ class CameraPanel(ctk.CTkFrame):
         YOLO-Detektion und Scan in einem eigenen Thread, höchstens SCAN_TIMEOUT_S ab dem Trigger (start_time).
         Danach wird der Scan abgebrochen und als Timeout gemeldet – auch wenn er in einer Bibliothek festhängt.
         superseded: optionaler Callback, True = neuerer Trigger, der Scan wird nicht mehr gebraucht.
-        → (Ergebnis, (YOLO-Konfidenz, Etikett-Box, 2-Klassen-Modus, gescanntes Bild))
+        → (Ergebnis inkl. "_stage_ms" (Dauer pro Stufe), (YOLO-Konfidenz, Etikett-Box, 2-Klassen-Modus, Bild))
         """
         timeout_s = float(self.app.config_data.get("scan_timeout_s", SCAN_TIMEOUT_S))
         abort = threading.Event()
         done = threading.Event()
         state = {"detection": (0.0, None, False, snapshot)}
+        stage_times = scanner.timing.StageTimes()
 
         def cancelled() -> bool:
             return abort.is_set() or (superseded is not None and superseded())
 
         def work():
             try:
-                detections, use_2class, conf, box, scan_frame = self.app.detect_labels(snapshot, self.cam_name)
-                state["detection"] = (conf, box, use_2class, scan_frame)
-                if use_2class:
-                    state["result"] = self._scan_frames(snapshot, detections, grabber, cancelled)
-                else:
-                    state["result"] = scanner.scan(scan_frame, cancellation_check=cancelled)
+                with scanner.timing.collect(stage_times):
+                    detections, use_2class, conf, box, scan_frame = self.app.detect_labels(snapshot, self.cam_name)
+                    state["detection"] = (conf, box, use_2class, scan_frame)
+                    if use_2class:
+                        state["result"] = self._scan_frames(snapshot, detections, grabber, cancelled)
+                    else:
+                        state["result"] = scanner.scan(scan_frame, cancellation_check=cancelled)
             except Exception as e:
                 logger.exception(f"[{self.cam_name}] Fehler im Scan: {e}")
                 state["result"] = _failure_result(f"Scan-Fehler: {e}", "SCAN_ERROR")
@@ -1342,14 +1400,16 @@ class CameraPanel(ctk.CTkFrame):
         worker = threading.Thread(target=work, name=f"Scan {self.cam_id}", daemon=True)
         worker.start()
         if done.wait(max(0.0, start_time + timeout_s - time.time())):
-            return state["result"], state["detection"]
-
-        abort.set()  # der Scan endet an der nächsten Abbruchstelle, sein Ergebnis wird verworfen
-        stack = sys._current_frames().get(worker.ident)
-        where = "".join(traceback.format_stack(stack, limit=8)).rstrip() if stack is not None else "?"
-        logger.warning(f"[{self.cam_name}] Scan nach {timeout_s:g} s abgebrochen (Timeout). Scan-Thread zuletzt in:\n"
-                       f"{where}")
-        return _failure_result(f"Abbruch nach {timeout_s:g} s", "TIMEOUT", method="Timeout"), state["detection"]
+            result = state["result"]
+        else:
+            abort.set()  # der Scan endet an der nächsten Abbruchstelle, sein Ergebnis wird verworfen
+            stack = sys._current_frames().get(worker.ident)
+            where = "".join(traceback.format_stack(stack, limit=8)).rstrip() if stack is not None else "?"
+            logger.warning(f"[{self.cam_name}] Scan nach {timeout_s:g} s abgebrochen (Timeout). Scan-Thread zuletzt in:\n"
+                           f"{where}")
+            result = _failure_result(f"Abbruch nach {timeout_s:g} s", "TIMEOUT", method="Timeout")
+        result["_stage_ms"] = stage_times.snapshot_ms()  # beim Timeout einschließlich der hängenden Stufe
+        return result, state["detection"]
 
     def _process_tcp_trigger_scan(self, token_id: int = 0) -> str | None:
         """Wird aufgerufen wenn per TCP ein Trigger '+' empfangen wird."""
@@ -1379,30 +1439,43 @@ class CameraPanel(ctk.CTkFrame):
         result["duration_ms"] = duration_ms
         logger.info(f"[{self.cam_name}] TCP-Scan fertig ({duration_ms}ms): {result}")
 
-        # Logging (nur für gültige, nicht stornierte Scans)
-        self._log_scan(result, scan_snapshot, grabber, detection_conf, detection_box, use_2class, scan_frame,
-                       trigger="TCP")
-
-        # Update GUI live in main thread
-        self.after(0, self._update_result, result)
+        # Zählen und Loggen dauern auf dem Netzlaufwerk einige 100 ms: erst nach der Antwort an die SPS
+        threading.Thread(target=self._record_tcp_scan, args=(result, scan_snapshot, grabber, detection_conf,
+                                                              detection_box, use_2class, scan_frame), daemon=True).start()
 
         if result["success"]:
             return result["result"]
         else:
             return "ERROR"
 
+    def _record_tcp_scan(self, result: dict, *log_args):
+        """TCP-Scan zählen, loggen und anzeigen (nur gültige, nicht stornierte Scans)."""
+        try:
+            with self._record_lock:
+                self._log_scan(result, *log_args, trigger="TCP")
+        except Exception as e:
+            logger.exception(f"[{self.cam_name}] TCP-Scan konnte nicht geloggt werden: {e}")
+        if not self._closed:
+            self.after(0, self._update_result, result, False)
+
     def _log_scan(self, result: dict, snapshot: np.ndarray | None, grabber: IDSFrameGrabber | None,
                   detection_conf: float, detection_box, use_2class: bool, scan_frame: np.ndarray | None, trigger: str):
-        """Scan-Logging (JSONL + Bild) im Log-Unterordner dieser Kamera."""
+        """Gelesene Horde zählen (result["horde_scans"]), Scan loggen (JSONL + Bild) im Log-Unterordner der Kamera."""
         if self.scan_logger is None:
             return
+        if result["success"]:
+            result["horde_scans"] = count_horde_scan(self.app.log_base_dir, self.app.config_data, result["result"])
         duration_ms = result["duration_ms"]
+        stages = result.get("_stage_ms") or {}
+        timing = {"total_ms": duration_ms, "scan_ms": duration_ms,
+                  **{f"{name}_ms": stages.get(name, 0) for name in scanner.timing.STAGES}}
+        timing["dmtx_ms"] = timing["zxing_ms"] + timing["module_ms"]
         exp_us = getattr(grabber, 'exposure_us', float(self._setting("last_exposure", 20.0)) * 1000.0)
         gain_val = getattr(grabber, 'gain', float(self._setting("last_gain", 1.0)))
         self.scan_logger.log_scan(
             scan_result=result,
             frame=snapshot,
-            timing={"total_ms": duration_ms, "yolo_ms": 0, "scan_ms": duration_ms},
+            timing=timing,
             detection_info={
                 "yolo_conf": detection_conf,
                 "crop_size": [scan_frame.shape[1], scan_frame.shape[0]] if detection_box else None,
@@ -1415,6 +1488,8 @@ class CameraPanel(ctk.CTkFrame):
                 "gain": gain_val,
                 "app_version": APP_VERSION,
                 "cam_id": self.cam_id,
+                "camera_name": self.cam_name,
+                "plant": self.app.config_data["plant"],
                 "port": self.tcp_port,
                 "trigger": trigger,
                 "auto_exposure": getattr(grabber, 'auto_exposure_enabled', False) if grabber else False
@@ -1475,6 +1550,7 @@ class CameraPanel(ctk.CTkFrame):
         prev_time = time.time()
         _reconnect_logged = False  # Verhindert Log-Spam bei Kamera-Ausfall
         reconnect_attempts = 0
+        self._reset_auto_scan()  # Stellen aus einem früheren Stream gelten nicht mehr
 
         while not stop.is_set():
             try:
@@ -1541,27 +1617,9 @@ class CameraPanel(ctk.CTkFrame):
                     with self.app.model_lock:
                         results = model.predict(frame, conf=yolo_detector.PREDICT_CONF, verbose=False)
                         self._last_detections = results[0]
-
-                # --- Smart Auto-Scan (Präsenzerkennung: DataMatrix ODER Text erkannt) ---
-                if self.auto_scan_enabled and not self._scan_running:
-                    has_presence = False
-                    with self.app.model_lock:
-                        if self._last_detections is not None and hasattr(self._last_detections, 'boxes'):
-                            has_presence = yolo_detector.has_label_presence(self._last_detections.boxes)
-                    
-                    if has_presence:
-                        self._absence_counter = 0
-                        if self._presence_state == "EMPTY":
-                            self._presence_counter += 1
-                            if self._presence_counter >= 2:  # 2 aufeinanderfolgende Frames stabil
-                                self._presence_state = "SCANNED"
-                                logger.info(f"[{self.cam_name}] Auto-Scan getriggert (DataMatrix oder Text erkannt)!")
-                                self.after(0, self.trigger_scan)
-                    else:
-                        self._presence_counter = 0
-                        self._absence_counter += 1
-                        if self._absence_counter >= 3:  # 3 leere Frames -> wieder bereit für nächste Horde
-                            self._presence_state = "EMPTY"
+                    # nur neue YOLO-Ergebnisse zählen: die Schleife läuft viel öfter, als YOLO rechnet
+                    if self.auto_scan_enabled and not self._scan_running:
+                        self._auto_scan_pass(yolo_detector.extract_detections(results[0]))
 
                 if not self.visible:
                     time.sleep(0.1)
@@ -1626,9 +1684,56 @@ class CameraPanel(ctk.CTkFrame):
             pass
 
     # ------------------------------------------------------------------ #
+    #  Auto-Scan                                                           #
+    # ------------------------------------------------------------------ #
+    def _reset_auto_scan(self):
+        self._auto_spots: list[dict] = []  # gescannte Etiketten {"box", "misses", "read"}, gesperrt bis Horde weg
+        self._auto_candidate: tuple | None = None  # Etikett-Box der ersten Sichtung
+        self._auto_steady = 0  # Durchläufe in Folge mit Etikett an dieser Stelle
+
+    def _auto_scan_pass(self, detections: list[dict]):
+        """
+        Auto-Scan nach einem YOLO-Durchlauf der Live-Ansicht. Ausgelöst wird erst, wenn ein Etikett
+        AUTO_SCAN_STEADY_PASSES Durchläufe in Folge an derselben Stelle erkannt wird (Horde steht; kurz erkannte
+        Muster im Hintergrund lösen nicht aus). Die gescannte Stelle bleibt gesperrt, bis dort
+        AUTO_SCAN_REARM_PASSES Durchläufe lang nichts mehr erkannt wurde (Horde weg); solange eine gelesene Horde
+        steht, löst auch keine andere Stelle aus.
+        """
+        for spot in list(self._auto_spots):
+            if any(yolo_detector.box_overlap(d["box"], spot["box"]) > 0 for d in detections):
+                spot["misses"] = 0
+                continue
+            spot["misses"] += 1
+            if spot["misses"] >= AUTO_SCAN_REARM_PASSES:
+                self._auto_spots.remove(spot)
+                logger.info(f"[{self.cam_name}] Auto-Scan: Etikett nicht mehr zu sehen, bereit für die nächste Horde.")
+
+        free = [region for region in yolo_detector.label_regions(detections)
+                if not any(yolo_detector.box_overlap(region, spot["box"]) > 0 for spot in self._auto_spots)]
+        if not free or any(spot["read"] for spot in self._auto_spots):
+            self._auto_candidate, self._auto_steady = None, 0
+            return
+        candidate = self._auto_candidate
+        region = next((r for r in free if candidate is not None
+                       and yolo_detector.box_overlap(r, candidate) >= 0.5), None)
+        if region is None:  # neues Etikett oder es hat sich bewegt
+            region = self._auto_candidate = free[0]
+            self._auto_steady = 0
+        self._auto_steady += 1
+        if self._auto_steady < AUTO_SCAN_STEADY_PASSES:
+            return
+
+        spot = {"box": region, "misses": 0, "read": False}
+        self._auto_spots.append(spot)
+        self._auto_candidate, self._auto_steady = None, 0
+        logger.info(f"[{self.cam_name}] Auto-Scan getriggert: Etikett steht bei {region}.")
+        self.after(0, self.trigger_scan, spot)
+
+    # ------------------------------------------------------------------ #
     #  Scan Trigger                                                        #
     # ------------------------------------------------------------------ #
-    def trigger_scan(self):
+    def trigger_scan(self, auto_spot: dict | None = None):
+        """Scan-Knopf oder Auto-Scan (auto_spot = Etikett-Stelle, die den Auto-Scan ausgelöst hat)."""
         if self._scan_running:
             return
         if self._last_frame is None:
@@ -1646,9 +1751,9 @@ class CameraPanel(ctk.CTkFrame):
 
         # Frame-Snapshot einfrieren: Wir verwenden das Frame, das zum Zeitpunkt des Scans aktuell war,
         # nicht self._last_frame (das sich im Hintergrund ständig ändert).
-        threading.Thread(target=self._run_scan, args=(self._last_frame.copy(),), daemon=True).start()
+        threading.Thread(target=self._run_scan, args=(self._last_frame.copy(), auto_spot), daemon=True).start()
 
-    def _run_scan(self, scan_snapshot):
+    def _run_scan(self, scan_snapshot, auto_spot: dict | None = None):
         logger.info(f"[{self.cam_name}] Scan gestartet...")
         start_time = time.time()
         grabber = self.grabber
@@ -1656,13 +1761,15 @@ class CameraPanel(ctk.CTkFrame):
         try:
             result, (detection_conf, detection_box, use_2class, scan_frame) = \
                 self._scan_with_timeout(scan_snapshot, grabber, start_time)
+            if auto_spot is not None:
+                auto_spot["read"] = bool(result["success"])
             duration_ms = int((time.time() - start_time) * 1000)
             result["duration_ms"] = duration_ms
             logger.info(f"[{self.cam_name}] Scan Ergebnis: {result} (Dauer: {duration_ms}ms)")
 
             # --- Scan-Logging (JSONL + Bild) ---
             self._log_scan(result, scan_snapshot, grabber, detection_conf, detection_box, use_2class, scan_frame,
-                           trigger="GUI")
+                           trigger="GUI" if auto_spot is None else "AUTO")
 
             # --- Active Learning: Auto-Save bei unsicherer Erkennung ---
             if result["success"] and detection_box is not None:
@@ -1676,7 +1783,8 @@ class CameraPanel(ctk.CTkFrame):
 
         self.after(0, self._update_result, result or _failure_result("Scan-Fehler", "SCAN_ERROR"))
 
-    def _update_result(self, result: dict):
+    def _update_result(self, result: dict, gui_scan: bool = True):
+        """Ergebnis anzeigen; nur ein GUI-Scan gibt danach Scan-Knopf und Auto-Scan wieder frei (TCP läuft parallel)."""
         success = result["success"]
         text = result["result"]
         method = result["method"]
@@ -1705,6 +1813,13 @@ class CameraPanel(ctk.CTkFrame):
         )
         conf_text = f"{confidence * 100:.0f}%" if confidence > 0 else ""
         self.conf_label.configure(text=conf_text)
+        horde_scans = result.get("horde_scans")
+        if horde_scans:
+            over = horde_scans > HORDE_SCAN_LIMIT
+            self.horde_label.configure(text=f"{'⚠ ' if over else ''}Horde-Scans: {horde_scans:,}".replace(",", "."),
+                                       text_color=DANGER if over else SUCCESS)
+        else:
+            self.horde_label.configure(text="")
         
         # Detail-Zeile: Diagnose-Info (DMTX + OCR Rohdaten + Dauer)
         detail_parts = []
@@ -1720,7 +1835,9 @@ class CameraPanel(ctk.CTkFrame):
         detail_text = "  |  ".join(detail_parts) if detail_parts else ""
         self.detail_label.configure(text=detail_text)
         self.auto_train_label.configure(text=f"Auto-Training: {self.app.auto_train_count} Bilder")
-        
+        if not gui_scan:
+            return
+
         self._scan_running = False
         self.scan_btn.configure(state="normal", text="◎  SCAN")
         try:
@@ -1763,7 +1880,10 @@ class DataMatrixReaderApp(ctk.CTk):
         self.config_data = _load_clean_config()
         self.camera_ips = _configured_camera_ips(self.config_data)
         self.log_base_dir: str | None = None  # beim ersten Stream-Start festgelegt (ensure_log_dir)
+        self._log_dir_for: str | None = None  # Log-Verzeichnis der Anlage, zu dem log_base_dir gehört
         self._log_dir_lock = threading.Lock()
+        self._purge_running = threading.Lock()
+        self._close_dialog: ClosePasswordDialog | None = None
         if "scan_time_budget_s" in self.config_data:
             scanner.config.SCAN_TIME_BUDGET_S = float(self.config_data["scan_time_budget_s"])
 
@@ -1793,14 +1913,38 @@ class DataMatrixReaderApp(ctk.CTk):
         for slot in self.config_data["cameras"]:
             self._add_panel(slot)
         self._on_tab_changed()
+        self._build_plant_selector()
 
         # --- Kameras beim Start im Hintergrund auflisten (danach Autostart) ---
         self.after(200, self.refresh_cameras)
+        self.after(300, self.refresh_plants)
+        self.after(IMAGE_PURGE_INTERVAL_MS, self._purge_images_periodically)
+
+    def _build_plant_selector(self):
+        """Anlage oben rechts neben den Reitern; zur Auswahl stehen die Unterordner von plants_dir."""
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        ctk.CTkLabel(bar, text="Anlage:", font=ctk.CTkFont(size=13, weight="bold"), text_color=TXT_DARK).pack(
+            side="left", padx=(0, 6))
+        plant = self.config_data["plant"]
+        self.plant_menu = ctk.CTkOptionMenu(bar, values=[plant] if plant else [], command=self._on_plant_selected,
+                                            width=110, height=28, dynamic_resizing=False,
+                                            font=ctk.CTkFont(size=13, weight="bold"))
+        self.plant_menu.set(plant or PLANT_PLACEHOLDER)
+        self.plant_menu.pack(side="left")
+        ctk.CTkButton(bar, text="⟳", width=28, height=28, fg_color=TXT_MID, hover_color="#64748B",
+                      command=self.refresh_plants).pack(side="left", padx=(4, 0))
+        bar.place(relx=1.0, x=-14, y=6, anchor="ne")
+
+    def _tab_name(self, slot: dict) -> str:
+        """Reiter = Kameraname (Front, Back); Reiternamen müssen eindeutig sein, bei gleichem Namen mit Port."""
+        name = slot["name"]
+        return name if all(panel.tab_name != name for panel in self.panels) else f"{name} ({slot['port']})"
 
     def _add_panel(self, slot: dict):
         port = slot["port"]
-        tab_name = f"{slot['name']}  ·  Port {port}"
-        tab = self.tabview.add(tab_name)
+        tab_name = self._tab_name(slot)
+        position = sum(1 for panel in self.panels if _tab_rank(panel._slot) <= _tab_rank(slot))
+        tab = self.tabview.insert(position, tab_name)
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(0, weight=1)
         panel = CameraPanel(tab, self, slot, port, tab_name)
@@ -1814,6 +1958,42 @@ class DataMatrixReaderApp(ctk.CTk):
 
     def save_config(self):
         _save_config(self.config_data)
+
+    def camera_full_name(self, slot: dict) -> str:
+        """Anlage und Kamera, z.B. APS4-Front."""
+        return camera_full_name(self.config_data["plant"], slot["name"])
+
+    # ------------------------------------------------------------------ #
+    #  Anlage                                                              #
+    # ------------------------------------------------------------------ #
+    def refresh_plants(self):
+        """Anlagen-Ordner im Hintergrund auflisten (Netzlaufwerk)."""
+        def _worker():
+            plants = list_plants(self.config_data)
+            self.after(0, self._on_plants_listed, plants)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_plants_listed(self, plants: list[str]):
+        current = self.config_data["plant"]
+        self.plant_menu.configure(values=plants if not current or current in plants else [current, *plants])
+        self.plant_menu.set(current or PLANT_PLACEHOLDER)
+
+    def _on_plant_selected(self, plant: str):
+        current = self.config_data["plant"]
+        if plant == current:
+            return
+        new_dir = plant_log_dir({**self.config_data, "plant": plant})
+        if not messagebox.askyesno(
+                "Anlage wechseln",
+                f"Diesen Rechner auf Anlage {plant} umstellen?\n\nDie Kameras heißen dann „Kamera {plant}-…“, "
+                f"Scan-Logs und Bilder werden gespeichert in:\n{new_dir}", parent=self):
+            self.plant_menu.set(current or PLANT_PLACEHOLDER)
+            return
+        self.config_data["plant"] = plant
+        self.save_config()
+        logger.info(f"Anlage gewechselt: {current} → {plant} (Scan-Logs: {new_dir})")
+        for panel in self.panels:
+            panel.apply_plant()
 
     # ------------------------------------------------------------------ #
     #  Kameras                                                             #
@@ -1871,12 +2051,13 @@ class DataMatrixReaderApp(ctk.CTk):
 
     def ensure_log_dir(self, wait_s: float, cancel: threading.Event) -> str:
         """
-        Log-Verzeichnis beim ersten Stream-Start. Nach dem Hochfahren ist ein Netzlaufwerk oft noch nicht verbunden:
-        bis zu wait_s darauf warten, statt die ganze Sitzung in ein Ausweichverzeichnis (z. B. C:\\Temp) zu loggen.
+        Log-Verzeichnis der eingestellten Anlage (beim ersten Stream-Start und nach einem Anlagenwechsel). Nach dem
+        Hochfahren ist ein Netzlaufwerk oft noch nicht verbunden: bis zu wait_s darauf warten, statt die ganze Sitzung
+        in ein Ausweichverzeichnis (z. B. C:\\WET-APS) zu loggen.
         """
         with self._log_dir_lock:
-            if self.log_base_dir is None:
-                preferred = self.config_data.get("log_dir", DEFAULT_LOG_DIR)
+            preferred = plant_log_dir(self.config_data)
+            if self._log_dir_for != preferred:
                 drive_root = os.path.splitdrive(preferred)[0] + os.sep
                 deadline = time.time() + wait_s
                 if wait_s > 0 and not os.path.exists(drive_root):
@@ -1884,6 +2065,7 @@ class DataMatrixReaderApp(ctk.CTk):
                 while time.time() < deadline and not os.path.exists(drive_root) and not cancel.wait(2.0):
                     pass
                 self.log_base_dir = resolve_log_directory(preferred)
+                self._log_dir_for = preferred
                 logger.info(f"Log-Verzeichnis: {self.log_base_dir}")
                 try:
                     # Logs der früheren Einzelkamera-Version liegen direkt im Log-Verzeichnis → Ordner von Kamera 1
@@ -1891,7 +2073,30 @@ class DataMatrixReaderApp(ctk.CTk):
                     move_legacy_logs(self.log_base_dir, first_cam_dir)
                 except Exception as e:
                     logger.error(f"Alte Logs im Log-Verzeichnis konnten nicht verschoben werden: {e}")
+                self.start_image_purge()
             return self.log_base_dir
+
+    # ------------------------------------------------------------------ #
+    #  Aufbewahrungsdauer der Bilder                                       #
+    # ------------------------------------------------------------------ #
+    def _purge_images_periodically(self):
+        self.start_image_purge()
+        self.after(IMAGE_PURGE_INTERVAL_MS, self._purge_images_periodically)
+
+    def start_image_purge(self):
+        """Löscht im Hintergrund die Bilder von Scans, die älter als die im Log Analyzer eingestellte Dauer sind."""
+        log_dir = self.log_base_dir
+        if log_dir is None or not self._purge_running.acquire(blocking=False):
+            return  # noch kein Log-Verzeichnis oder Aufräumen läuft schon
+
+        def _worker():
+            try:
+                purge_old_images(log_dir, read_image_retention_days(log_dir))
+            except Exception as e:
+                logger.error(f"Alte Bilder konnten nicht gelöscht werden: {e}")
+            finally:
+                self._purge_running.release()
+        threading.Thread(target=_worker, daemon=True).start()
 
     def detect_labels(self, snapshot: np.ndarray, cam_name: str) -> tuple[list[dict], bool, float, tuple | None, np.ndarray]:
         """
@@ -1903,8 +2108,13 @@ class DataMatrixReaderApp(ctk.CTk):
         """
         if self.model is None:
             return [], False, 0.0, None, snapshot
-        with self.model_lock:
-            results = self.model.predict(snapshot, conf=yolo_detector.PREDICT_CONF, verbose=False)
+        with scanner.timing.stage("yolo_wait"):  # die Live-Ansicht nutzt dasselbe Modell
+            self.model_lock.acquire()
+        try:
+            with scanner.timing.stage("yolo"):
+                results = self.model.predict(snapshot, conf=yolo_detector.PREDICT_CONF, verbose=False)
+        finally:
+            self.model_lock.release()
         detections = yolo_detector.extract_detections(results[0], min_conf=0.3) if results else []
 
         detected_classes = {d["cls"] for d in detections}
@@ -1954,10 +2164,84 @@ class DataMatrixReaderApp(ctk.CTk):
             except Exception as e:
                 logger.error(f"Auto-Save Fehler: {e}")
 
+    def close_password(self) -> str:
+        """Passwort zum Beenden des DataMatrixReaders."""
+        return "".join((self.config_data.get("plant") or DEFAULT_PLANT).split()).lower()
+
     def on_closing(self):
+        """Fenster schließen: erst nach Eingabe des Passworts beenden, damit niemand den Reader versehentlich schließt."""
+        if not self.config_data["plant"]:  # noch keine Anlage eingerichtet: ohne Stream liest er ohnehin nichts
+            self._shutdown()
+            return
+        if self._close_dialog is not None and self._close_dialog.winfo_exists():
+            self._close_dialog.lift()
+            self._close_dialog.focus_force()
+            return
+        self._close_dialog = ClosePasswordDialog(self, self.config_data.get("plant") or DEFAULT_PLANT,
+                                                 self.close_password(), self._shutdown)
+
+    def _shutdown(self):
+        logger.info("DataMatrixReader wird nach Passworteingabe beendet.")
         for panel in self.panels:
             panel.shutdown()
         self.destroy()
+
+
+class ClosePasswordDialog(ctk.CTkToplevel):
+    """Fragt beim Schließen des DataMatrixReaders das Passwort ab; on_confirm wird nur bei richtigem Passwort gerufen."""
+
+    def __init__(self, master: ctk.CTk, plant: str, password: str, on_confirm):
+        super().__init__(master, fg_color=BG_CARD)
+        self.title("DataMatrixReader beenden")
+        self.resizable(False, False)
+        self.transient(master)
+        self._password = password
+        self._on_confirm = on_confirm
+        bold = ctk.CTkFont(size=12, weight="bold")
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=22, pady=(18, 14))
+        ctk.CTkLabel(body, text="DataMatrixReader wirklich beenden?", anchor="w", text_color=TXT_DARK,
+                     font=ctk.CTkFont(size=15, weight="bold")).pack(fill="x")
+        ctk.CTkLabel(body, text=f"Solange der DataMatrixReader nicht läuft, werden an der Anlage {plant} keine Codes "
+                                f"gelesen.\nZum Beenden bitte das Passwort eingeben.",
+                     anchor="w", justify="left", wraplength=400, font=ctk.CTkFont(size=12),
+                     text_color=TXT_MID).pack(fill="x", pady=(6, 0))
+        ctk.CTkLabel(body, text="Passwort:", anchor="w", font=bold, text_color=TXT_MID).pack(fill="x", pady=(12, 2))
+        self.entry = ctk.CTkEntry(body, width=220, height=36, show="•", font=ctk.CTkFont(size=16))
+        self.entry.pack(anchor="w")
+        self.hint = ctk.CTkLabel(body, text="", anchor="w", font=ctk.CTkFont(size=11), text_color=DANGER)
+        self.hint.pack(fill="x", pady=(4, 0))
+
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(fill="x", padx=22, pady=(0, 18))
+        ctk.CTkButton(buttons, text="Beenden", width=110, fg_color=DANGER, hover_color="#B91C1C", font=bold,
+                      command=self._submit).pack(side="right")
+        ctk.CTkButton(buttons, text="Abbrechen", width=100, fg_color=BG_SIDE, text_color=TXT_DARK, hover_color=BORDER,
+                      border_width=1, border_color=BORDER, font=bold, command=self.destroy).pack(side="right",
+                                                                                                 padx=(0, 8))
+        self.bind("<Return>", lambda _e: self._submit())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        self.update_idletasks()
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.lift()
+        self.grab_set()
+        self.after(150, self.entry.focus_set)  # sofort gesetzt geht der Fokus beim CTkToplevel wieder verloren
+
+    def _submit(self):
+        if self.entry.get().strip() != self._password:
+            logger.warning("Beenden des DataMatrixReaders: falsches Passwort eingegeben.")
+            self.entry.delete(0, "end")
+            self.hint.configure(text="Falsches Passwort.")
+            self.entry.focus_set()
+            return
+        self.grab_release()
+        self.destroy()
+        self._on_confirm()
 
 
 def _already_running() -> bool:

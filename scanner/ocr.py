@@ -54,6 +54,42 @@ def _read_text(reader, image: np.ndarray) -> list:
     return reader.readtext(image, detail=1, paragraph=False, beamWidth=1, allowlist=ALLOWED_CHARS)
 
 
+_RECOGNIZER_HEIGHT = 64  # Zeilenhöhe des EasyOCR-Erkenners (latin_g2)
+
+
+def score_text_candidates(line: np.ndarray, candidates: list[str]) -> tuple[dict[str, float], str]:
+    """
+    Eingeschränkte OCR einer entzerrten Textzeile mit dem EasyOCR-Erkenner (nur erlaubte Zeichen):
+    → (log. Wahrscheinlichkeit je Kandidat (CTC), freie Lesung (wahrscheinlichster Pfad)).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    reader = load_ocr()
+    model = reader.recognizer
+    model.eval()
+    gray = to_gray(line)
+    h, w = gray.shape
+    width = max(int(np.ceil(_RECOGNIZER_HEIGHT * w / h)), _RECOGNIZER_HEIGHT)
+    img = cv2.resize(gray, (width, _RECOGNIZER_HEIGHT), interpolation=cv2.INTER_CUBIC).astype(np.float32) / 255.0
+    with torch.no_grad():
+        preds = model(torch.from_numpy((img - 0.5) / 0.5)[None, None], torch.zeros(1, 1, dtype=torch.long))
+        classes = [0] + [reader.character.index(c) + 1 for c in ALLOWED_CHARS]  # 0 = CTC-Leerzeichen
+        log_probs = F.log_softmax(preds[0, :, classes], dim=-1)
+        steps = log_probs.shape[0]
+        index = {c: i + 1 for i, c in enumerate(ALLOWED_CHARS)}
+        loss = F.ctc_loss(log_probs[:, None, :].expand(steps, len(candidates), len(classes)),
+                          torch.tensor([index[c] for cand in candidates for c in cand], dtype=torch.long),
+                          torch.full((len(candidates),), steps, dtype=torch.long),
+                          torch.tensor([len(cand) for cand in candidates], dtype=torch.long), reduction="none")
+    reading, previous = [], 0
+    for k in log_probs.argmax(dim=-1).tolist():
+        if k != previous and k != 0:
+            reading.append(ALLOWED_CHARS[k - 1])
+        previous = k
+    return {cand: -float(value) for cand, value in zip(candidates, loss)}, "".join(reading)
+
+
 # --------------------------------------------------------------------------- #
 #  Vorverarbeitung                                                             #
 # --------------------------------------------------------------------------- #

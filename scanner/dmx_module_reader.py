@@ -11,18 +11,22 @@ Stufen des Ergebnisses:
     "rs"          Reed-Solomon-Decode (≤ 2 Fehler) stimmt mit dem Codebuch-Abgleich überein
     "rs_erasure"  Reed-Solomon mit Löschungen (Restredundanz ≥ 1) + Codebuch-Abgleich
     "soft"        nur Codebuch-Abgleich mit kalibrierten Schwellen (config.SOFT_*)
+    "soft_text"   unscharfes Symbol: Codebuch mit Unschärfemodell (blur_candidates) und Klarschrift (Bewertung der
+                  Kandidaten durch den OCR-Erkenner, confirm_with_text) nennen denselben Code – vergibt die Pipeline
 """
 
 import logging
+import math
 import time
+from functools import lru_cache
 
 import cv2
 import numpy as np
 
 from . import config
 from .code_format import dmx_text_to_code
-from .dmx_codec import (GRID_SIZE, codebook_data_patterns, codewords_from_dark_modules, data_module_codewords,
-                        decode_ascii_codewords, rs_decode)
+from .dmx_codec import (GRID_SIZE, all_code_grids, codebook_data_patterns, codewords_from_dark_modules,
+                        data_module_codewords, decode_ascii_codewords, rs_decode)
 from .image_ops import rect_kernel
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,26 @@ _ERASURE_MIN_FRAME_T = 2.5
 _ERASURE_MIN_NCC = 0.50
 _ERASURE_MIN_MARGIN = 0.10
 _MAX_ERASURES = 3
+
+# Unscharfe Symbole: Codebuch, dessen Vorlagen wie das Symbol geglättet sind. Allein nicht sicher genug → der
+# beste Kandidat gilt nur, wenn die Klarschrift ihn bestätigt (Kalibrierung: 657 Benchmark- und Feldbilder, 17.700
+# verwackelte Gitter mit und ohne richtigen Code im Codebuch: 0 Fehlannahmen).
+_BLUR_SIGMAS = (5 / 16, 7 / 16, 9 / 16, 11 / 16)  # Gauß-Unschärfe der Vorlagen in Modulen (je Symbol die passendste)
+_BLUR_MIN_NCC = 0.65          # Standardstufe, Rahmen t ≥ config.SOFT_MIN_FRAME_T
+_BLUR_MIN_MARGIN = 0.10
+_TEXT_CANDIDATES = 8          # so viele Kandidaten bewertet die Klarschrift
+_TEXT_DMX_LEAD = 0.15         # Vorsprung im Codebuch, ab dem ein Konkurrent ohne Klarschrift ausscheidet
+_TEXT_MIN_LEAD = 4.0          # sonst muss die Klarschrift ihn um ≥ 4 (log. Wahrscheinlichkeit) ausschließen
+_TEXT_MAX_CONTRA = 4.0        # bevorzugt die Klarschrift einen Konkurrenten so deutlich, gilt keiner
+# Strenge Stufe für schwächere Belege (stark defokussiert: Rahmen t 2.5-3.0, Fremdes ≤ 2.2; NCC 0.60-0.65): nur mit
+# deutlichem Abstand zu allen Konkurrenten. Belastungstest (774 Benchmark- und Feldbilder, 30.186 echte, verwackelte
+# und zusätzlich geglättete Symbole), Fehlannahmen des Codebuchs vor der Klarschrift-Prüfung: mit richtigem Code 0
+# (Standardstufe 1), ohne richtigen Code 1 (Standardstufe 124, darunter dieser); beide Stufen zusammen nehmen nur
+# richtige Codes zusätzlich an.
+BLUR_MIN_FRAME_T = 2.5        # Rahmengüte, ab der der Unschärfepfad prüft (Standardstufe ab config.SOFT_MIN_FRAME_T)
+_BLUR_STRICT_MIN_NCC = 0.60
+_BLUR_STRICT_MIN_MARGIN = 0.15
+_BLUR_STRICT_DMX_LEAD = 0.20
 
 # --- Rahmenmodell: L-Finder + Timing-Muster (36 Module) und Quiet Zone (44 Module, hell) ---
 _frame = []
@@ -275,6 +299,120 @@ def _rs_text(codewords: list[int], erasures=(), max_errors: int | None = None) -
     return decode_ascii_codewords(decoded[0][:3]) or "", decoded[1]
 
 
+@lru_cache(maxsize=1)
+def _trend_basis() -> np.ndarray:
+    """Orthonormalbasis für Mittelwert und linearen Helligkeitsverlauf über die 8x8 Datenmodule."""
+    rows, cols = np.divmod(np.arange(64), 8)
+    q, _ = np.linalg.qr(np.stack([np.ones(64), rows - 3.5, cols - 3.5], axis=1))
+    return q
+
+
+def _without_trend(vectors: np.ndarray) -> np.ndarray:
+    """Zeilenweise ohne Mittelwert und linearen Verlauf, auf Länge 1 normiert (Nullvektor bleibt 0)."""
+    q = _trend_basis()
+    v = vectors - (vectors @ q) @ q.T
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+
+
+def _blur_spread(sigma: float) -> np.ndarray:
+    """
+    Anteil von Modul j (Gitterspalte -1..10) am Abtastwert von Datenmodul i (1..8), wenn das Bild mit einer
+    Gauß-Unschärfe sigma (in Modulen) aufgenommen wurde; abgetastet wie im Modul-Sampling (_SUB_DATA).
+    """
+    offsets = np.unique(_SUB_DATA[:, 0])
+    spread = np.zeros((_N - 2, _N + 2))
+    for i in range(1, _N - 1):
+        for col, j in enumerate(range(-1, _N + 1)):
+            spread[i - 1, col] = np.mean([0.5 * (math.erf((i + o - j) / (sigma * math.sqrt(2)))
+                                                 - math.erf((i + o - j - 1) / (sigma * math.sqrt(2))))
+                                          for o in offsets])
+    return spread
+
+
+@lru_cache(maxsize=1)
+def _blur_codebooks() -> tuple[list[str], list[np.ndarray]]:
+    """
+    Codebücher für unscharfe Aufnahmen (je _BLUR_SIGMAS): Datenmodule aller Codes, wie sie geglättet erscheinen –
+    Nachbarmodule, Rahmen und Quiet Zone strahlen ein –, ohne Mittelwert und linearen Verlauf, normiert.
+    """
+    codes, grids = all_code_grids()
+    full = np.ones((len(codes), _N + 2, _N + 2), np.float32)  # 1 = hell; Quiet Zone als äußerer Ring
+    full[:, 1:-1, 1:-1] = grids.reshape(-1, _N, _N)
+    books = []
+    for sigma in _BLUR_SIGMAS:
+        spread = _blur_spread(sigma).astype(np.float32)
+        inside = spread.sum(axis=1)
+        outside = 1.0 - np.outer(inside, inside)  # außerhalb des 12x12-Gitters: helles Etikett
+        pred = np.einsum("ij,njk,lk->nil", spread, full, spread) + outside
+        books.append(_without_trend(pred.reshape(len(codes), -1)).astype(np.float32))
+    return codes, books
+
+
+@lru_cache(maxsize=1)
+def _rect_data_maps() -> tuple[np.ndarray, np.ndarray]:
+    """Abtastpunkte (je 5x5) der 8x8 Datenmodule im entzerrten Symbol (_SYMBOL_REGION, _RECT_PX)."""
+    offsets = np.unique(_SUB_DATA[:, 0])
+    pos = ((np.arange(1, _N - 1)[:, None] - _SYMBOL_REGION[0] + offsets[None, :]) * _RECT_PX).ravel()
+    map_x, map_y = np.meshgrid(pos.astype(np.float32), pos.astype(np.float32))
+    return map_x, map_y
+
+
+def blur_candidates(gray: np.ndarray, quad, frame_t: float) -> tuple[list[tuple[str, float]], bool] | None:
+    """
+    Unscharfes Symbol: die _TEXT_CANDIDATES besten Codes im Codebuch mit Unschärfemodell (das Codebuch der
+    Unschärfestufe mit der höchsten besten Korrelation) → ([(Code, NCC), ...] bester zuerst, nur strenge Stufe);
+    None, wenn der beste Code weder nach der Standard- noch nach der strengen Stufe eindeutig genug führt
+    (frame_t: Rahmengüte des Fits) oder das scharfe Codebuch einen anderen nennt.
+    Abgetastet wird das aus dem Kamerabild entzerrte Symbol (wie in der Kalibrierung).
+    """
+    if frame_t < BLUR_MIN_FRAME_T:
+        return None
+    feature = speckle_feature(_rectify(gray, quad, _SYMBOL_REGION, _RECT_PX))
+    map_x, map_y = _rect_data_maps()
+    values = cv2.remap(feature, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    values = values.reshape(_N - 2, len(map_x) // (_N - 2), _N - 2, -1).mean(axis=(1, 3)).ravel()
+
+    sharp_codes, sharp_book = codebook_data_patterns()
+    centered = values - values.mean()
+    sharp_best = sharp_codes[int(np.argmax(sharp_book @ (centered / max(np.linalg.norm(centered), 1e-9))))]
+
+    codes, books = _blur_codebooks()
+    obs = _without_trend(values[None].astype(np.float64))[0].astype(np.float32)
+    scores = max((book @ obs for book in books), key=lambda s: float(s.max()))
+    top = np.argpartition(scores, -(_TEXT_CANDIDATES + 1))[-(_TEXT_CANDIDATES + 1):]
+    top = top[np.argsort(scores[top])[::-1]]
+    ranked = [(codes[i], float(scores[i])) for i in top]
+    best, ncc1 = ranked[0]
+    margin, lead = ncc1 - ranked[1][1], ncc1 - ranked[-1][1]
+    standard = frame_t >= config.SOFT_MIN_FRAME_T and ncc1 >= _BLUR_MIN_NCC and margin >= _BLUR_MIN_MARGIN \
+        and lead >= _TEXT_DMX_LEAD
+    strict = ncc1 >= _BLUR_STRICT_MIN_NCC and margin >= _BLUR_STRICT_MIN_MARGIN and lead >= _BLUR_STRICT_DMX_LEAD
+    if best != sharp_best or not (standard or strict):
+        return None
+    return ranked[:_TEXT_CANDIDATES], not standard
+
+
+def confirm_with_text(candidates: list[tuple[str, float]], text_scores: dict[str, float],
+                      strict: bool = False) -> tuple[bool, float]:
+    """
+    Gemeinsame Regel für blur_candidates() und die Klarschrift (log. Wahrscheinlichkeit je Kandidat): jeder
+    Konkurrent muss im Codebuch um _TEXT_DMX_LEAD zurückliegen oder von der Klarschrift um _TEXT_MIN_LEAD
+    ausgeschlossen werden; bevorzugt die Klarschrift einen Konkurrenten deutlich, gilt keiner. Hat nur die strenge
+    Stufe den Kandidaten zugelassen (strict), muss die Klarschrift jeden Konkurrenten selbst ausschließen.
+    → (angenommen, kleinster Klarschrift-Abstand des besten Kandidaten zu den Konkurrenten, auch negativ)
+    """
+    best, ncc1 = candidates[0]
+    if not math.isfinite(text_scores[best]):
+        return False, float("-inf")
+    min_lead = float("inf")
+    for code, ncc in candidates[1:]:
+        lead = text_scores[best] - text_scores[code]
+        min_lead = min(min_lead, lead)
+        if lead <= -_TEXT_MAX_CONTRA or ((strict or ncc1 - ncc < _TEXT_DMX_LEAD) and lead < _TEXT_MIN_LEAD):
+            return False, min_lead
+    return True, min_lead
+
+
 def decode_data_modules(values: np.ndarray, frame_t: float) -> dict:
     """
     64 Datenmodul-Werte (hell = groß) → Code mit Stufe.
@@ -283,7 +421,7 @@ def decode_data_modules(values: np.ndarray, frame_t: float) -> dict:
     """
     codes, book = codebook_data_patterns()
     out = {"code": None, "tier": None, "ncc": 0.0, "margin": 0.0, "frame_t": float(frame_t),
-           "rs_errors": None, "erasures": 0, "best": None}
+           "rs_errors": None, "erasures": 0, "best": None, "conflict": False}
     centered = values - values.mean()
     norm = float(np.linalg.norm(centered))
     if norm < 1e-6:
@@ -303,6 +441,7 @@ def decode_data_modules(values: np.ndarray, frame_t: float) -> dict:
         rs_code = dmx_text_to_code(rs_text)
         if rs_code != best:
             logger.warning(f"[MODUL] Reed-Solomon liefert '{rs_text}', Codebuch '{best}' → verworfen.")
+            out["conflict"] = True
             return out
         if frame_t >= _RS_MIN_FRAME_T:
             out.update(code=rs_code, tier="rs", rs_errors=rs_errors)
@@ -321,6 +460,7 @@ def decode_data_modules(values: np.ndarray, frame_t: float) -> dict:
             continue  # kein Decode oder Fehlkorrektur in Fremdinhalt
         if code != best:
             logger.warning(f"[MODUL] RS mit Löschungen liefert '{code}', Codebuch '{best}' → verworfen.")
+            out["conflict"] = True
             return out
         if frame_t >= _ERASURE_MIN_FRAME_T and out["ncc"] >= _ERASURE_MIN_NCC and out["margin"] >= _ERASURE_MIN_MARGIN:
             out.update(code=code, tier="rs_erasure", rs_errors=rs_errors, erasures=n_erasures)
@@ -420,23 +560,54 @@ def find_symbol_candidates(gray: np.ndarray, search_boxes=(), max_candidates: in
     return kept[:max_candidates]
 
 
+def _box_candidate(box) -> dict | None:
+    """
+    Symbolkandidat direkt aus einer YOLO-DataMatrix-Box. Trainiert ist die Box als Code + Rand von
+    max(10 px, 10 % der Codeseite) (prepare_dataset_v2.boxes_from_corners); ohne diesen Rand ergibt sie ein
+    achsparalleles Startviereck. Hilft, wenn die Blob-Suche den Code nicht sauber abgrenzt, z. B. bei frontaler
+    Kamera, wenn die nahe Klarschrift mit dem Code zu einem fast quadratischen Blob verschmilzt.
+    """
+    x1, y1, x2, y2 = (float(v) for v in box)
+    pad = max(10.0, max(x2 - x1, y2 - y1) / 12.0)
+    x1, y1, x2, y2 = x1 + pad, y1 + pad, x2 - pad, y2 - pad
+    if min(x2 - x1, y2 - y1) < 2 * _N:
+        return None
+    return {"box": (x1, y1, x2, y2), "module_px": max(x2 - x1, y2 - y1) / _N, "score": 0.0,
+            "quad": np.float32([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])}
+
+
 # --------------------------------------------------------------------------- #
 #  Öffentliche Schnittstelle                                                   #
 # --------------------------------------------------------------------------- #
 
 # Klarschrift unter dem Symbol in Moduleinheiten (0-2 Module Abstand, ~4-5 Module hoch, leicht nach rechts versetzt)
 _TEXT_REGION = (0.0, _N + 1.2, _N + 0.15, _N + 7.0)
+# Klarschriftzeile für die Kandidatenbewertung: breiter (das erste Zeichen ragt teils über den Code hinaus) und ohne
+# die dunkle Etikettkante darunter
+_TEXT_LINE_REGION = (-1.5, _N + 1.5, _N + 1.0, _N + 6.6)
+_SYMBOL_REGION = (-1.0, _N + 1.0, -1.0, _N + 1.0)  # Symbol mit Quiet-Zone-Ring
+_RECT_PX = 16  # Pixel je Modul der entzerrten Ausschnitte für Unschärfemodell und Klarschriftzeile
 
 
-def text_crop_from_quad(frame: np.ndarray, quad, px_per_module: int = 16) -> np.ndarray:
-    """Entzerrter, aufrechter Ausschnitt der Klarschrift unter dem Code (unabhängig von Drehung und Perspektive)."""
-    x0, x1, y0, y1 = _TEXT_REGION
+def _rectify(image: np.ndarray, quad, region, px_per_module: float) -> np.ndarray:
+    """Entzerrter, aufrechter Bildausschnitt region = (x0, x1, y0, y1) in Moduleinheiten des Symbolgitters."""
+    x0, x1, y0, y1 = region
     s = float(px_per_module)
     to_grid = np.array([[1.0 / s, 0.0, x0], [0.0, 1.0 / s, y0], [0.0, 0.0, 1.0]])
     matrix = _homographies(np.float32(quad)[None])[0] @ to_grid
     size = (int((x1 - x0) * s), int((y1 - y0) * s))
-    return cv2.warpPerspective(frame, matrix, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+    return cv2.warpPerspective(image, matrix, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                borderMode=cv2.BORDER_REPLICATE)
+
+
+def text_crop_from_quad(frame: np.ndarray, quad, px_per_module: int = 16) -> np.ndarray:
+    """Entzerrter, aufrechter Ausschnitt der Klarschrift unter dem Code (unabhängig von Drehung und Perspektive)."""
+    return _rectify(frame, quad, _TEXT_REGION, px_per_module)
+
+
+def text_line_from_quad(gray: np.ndarray, quad) -> np.ndarray:
+    """Klarschriftzeile für die Kandidatenbewertung (confirm_with_text), entzerrt wie text_crop_from_quad()."""
+    return _rectify(gray, quad, _TEXT_LINE_REGION, _RECT_PX)
 
 
 def _rank(result: dict) -> tuple:
@@ -444,6 +615,17 @@ def _rank(result: dict) -> tuple:
     if result["tier"] in ("rs", "rs_erasure"):
         return (2, result["ncc"])
     return (1, result["margin"]) if result["tier"] == "soft" else (0, result["ncc"])
+
+
+def _better(result: dict | None, best: dict | None) -> dict | None:
+    """Das nach _rank bessere Ergebnis; ein fehlgeschlagener Fit (None) ändert nichts."""
+    if result is not None and (best is None or _rank(result) > _rank(best)):
+        return result
+    return best
+
+
+def _accepted(result: dict | None) -> bool:
+    return result is not None and result["tier"] is not None
 
 
 def _prepare_candidate(gray: np.ndarray, cand: dict) -> dict | None:
@@ -474,6 +656,14 @@ def _prepare_candidate(gray: np.ndarray, cand: dict) -> dict | None:
             "screened": screened, "screen_t": max(t for _, t in screened)}
 
 
+def _try_prepare(gray: np.ndarray, cand: dict) -> dict | None:
+    try:
+        return _prepare_candidate(gray, cand)
+    except cv2.error as e:
+        logger.debug(f"[MODUL] Kandidat {cand['box']} Fehler: {e}")
+        return None
+
+
 def _read_prepared(prep: dict, deadline: float | None) -> dict | None:
     quad, frame_t = _fit_symbol(prep["feature"], prep["quad0"], prep["screened"], deadline)
     if quad is None:
@@ -490,7 +680,8 @@ def read_dmx_modules(frame: np.ndarray, search_boxes=(), deadline: float | None 
 
     Args:
         frame: Kamerabild (BGR oder Graustufen).
-        search_boxes: YOLO-DataMatrix-Boxen (x1, y1, x2, y2), beste zuerst; leer = Gesamtbild.
+        search_boxes: YOLO-DataMatrix-Boxen (x1, y1, x2, y2), beste zuerst; leer = Gesamtbild. Treffen die
+                      Blob-Kandidaten das Symbol nicht, dient die Box selbst als Startviereck.
         deadline: time.perf_counter()-Zeitpunkt, nach dem keine weiteren Kandidaten mehr geprüft werden.
 
     Returns:
@@ -508,11 +699,7 @@ def read_dmx_modules(frame: np.ndarray, search_boxes=(), deadline: float | None 
     for index, cand in enumerate(candidates):
         if deadline is not None and index > 0 and time.perf_counter() > deadline:
             break
-        try:
-            prep = _prepare_candidate(gray, cand)
-        except cv2.error as e:
-            logger.debug(f"[MODUL] Kandidat {cand['box']} Fehler: {e}")
-            continue
+        prep = _try_prepare(gray, cand)
         if prep is None:
             continue
         if prep["screen_t"] < _EAGER_SCREEN_T:
@@ -520,13 +707,11 @@ def read_dmx_modules(frame: np.ndarray, search_boxes=(), deadline: float | None 
             continue
         # Deutlicher Rahmen: sofort fitten; Reed-Solomon oder Soft beendet die Suche
         fits += 1
-        result = _read_prepared(prep, deadline)
-        if result is not None and (best is None or _rank(result) > _rank(best)):
-            best = result
-        if best is not None and best["tier"] is not None:
+        best = _better(_read_prepared(prep, deadline), best)
+        if _accepted(best):
             break
 
-    if best is None or best["tier"] is None:
+    if not _accepted(best):
         pending.sort(key=lambda p: -p["screen_t"])
         for prep in pending:
             if fits >= MAX_FULL_FITS or prep["screen_t"] < _MIN_SCREEN_T:
@@ -534,16 +719,31 @@ def read_dmx_modules(frame: np.ndarray, search_boxes=(), deadline: float | None 
             if deadline is not None and fits > 0 and time.perf_counter() > deadline:
                 break
             fits += 1
-            result = _read_prepared(prep, deadline)
-            if result is None:
-                continue
-            if best is None or _rank(result) > _rank(best):
-                best = result
-            if best["tier"] is not None:
+            best = _better(_read_prepared(prep, deadline), best)
+            if _accepted(best):
                 break
 
+    # Kein Blob-Kandidat traf das Symbol (kein Code, Rahmen unter der Soft-Schwelle, ab der Unschärfemodell und
+    # Klarschrift-Abgleich ihn nutzen): Startviereck aus der YOLO-Box selbst (ohne den Rand des Trainings). Ein
+    # Widerspruch zwischen Reed-Solomon und Codebuch bleibt bestehen und wird nicht durch einen Neufit überstimmt.
+    n_candidates = len(candidates)
+    box_cands = []
+    if best is None or (best["tier"] is None and not best["conflict"] and best["frame_t"] < config.SOFT_MIN_FRAME_T):
+        box_cands = [c for c in map(_box_candidate, list(search_boxes)[:2]) if c is not None]
+    for cand in box_cands:
+        if deadline is not None and fits > 0 and time.perf_counter() > deadline:
+            break
+        n_candidates += 1
+        prep = _try_prepare(gray, cand)
+        if prep is None or prep["screen_t"] < _MIN_SCREEN_T:
+            continue
+        fits += 1
+        best = _better(_read_prepared(prep, deadline), best)
+        if _accepted(best):
+            break
+
     out = dict(best or empty)
-    out["candidates"] = len(candidates)
+    out["candidates"] = n_candidates
     out["ms"] = int((time.perf_counter() - t0) * 1000)
     if out["tier"]:
         logger.info(f"[MODUL] '{out['code']}' ({out['tier']}, NCC={out['ncc']:.2f}, Marge={out['margin']:.2f}, "

@@ -5,10 +5,16 @@ log_analyzer_app.py — Analyse- und Diagnose-App für die Scan-Logs des DataMat
 Alle Dateizugriffe laufen in einem Hintergrund-Thread; beim Live-Update werden nur neu angehängte Zeilen
 gelesen. Die Oberfläche arbeitet auf kompakten ScanRecord-Objekten und bekommt Kennzahlen fertig berechnet,
 vollständige Datensätze und Bilder werden erst bei Auswahl nachgeladen.
+Der Reiter „Tray Statistics“ zeigt die Scans je Horde. Fehlschläge enthalten keinen Code: sie zählen für eine
+Horde, sobald sie im Log-Explorer manuell zugeordnet sind (horde_assignments.json im Log-Verzeichnis).
+Im Anlagen-Ordner (z.B. U:\\WET-APS) sind die Logs aller Anlagen geladen: die Seitenleiste zeigt jede Anlage mit
+ihren Kameras zum Aufklappen; die Logs der gewählten Anlage werden zuerst gelesen, die der übrigen danach in Schritten.
+Auch ein Ordner darüber (z.B. U:\\) geht: die Anlagen-Ordner darin werden gesucht und als eigene Ebene angezeigt.
 """
 
 import bisect
 import csv
+import heapq
 import itertools
 import json
 import os
@@ -18,9 +24,11 @@ import shutil
 import sys
 import threading
 import time
+import tkinter as tk
 import tkinter.font as tkfont
 import traceback
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
@@ -58,26 +66,43 @@ GRADE_COLORS = {"A": SUCCESS, "B": ACCENT, "C": WARN, "D": DANGER}
 METHOD_COLORS = {"Verifiziert": SUCCESS, "Modulabgleich": "#0891B2", "OCR": ACCENT, "Rekonstruiert": WARN,
                  "Fehler": DANGER, "Timeout": DANGER}
 
-APP_VERSION = "5.0"
+APP_VERSION = "30.0"  # DataDetector-Version wie APP_VERSION in vision_app.py
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
-DEFAULT_LOG_DIR = r"U:\Temp\DataMatrixReader.logFiles"
+# Eigene Datei statt config.json: der Reader schreibt config.json aus seinem Speicherstand neu
+SETTINGS_FILE = os.path.join(APP_DIR, "log_analyzer_settings.json")
 ALL_SOURCES = "__ALL__"
 TIME_RANGES = ("Heute", "7 Tage", "30 Tage", "Alle")
 GRADE_FILTERS = ("Alle Grades", "Grade A", "Grade B", "Grade C", "Grade D")
-STATUS_FILTERS = ("Alle Status", "Erfolg", "Fehlgeschlagen", "Verifiziert", "Modulabgleich", "OCR", "Rekonstruiert",
-                  "Fehler", "Timeout")
+STATUS_FILTERS = ("Alle Status", "Erfolg", "Fehlgeschlagen", "Ohne Horde", "Verifiziert", "Unbestätigt",
+                  "Modulabgleich", "OCR", "Rekonstruiert", "Fehler", "Timeout")
+TRAY_TAB = "Tray Statistics"  # Reiter mit den Scans je Horde (engl. tray)
+ASSIGNMENTS_FILE = "horde_assignments.json"  # im Log-Verzeichnis: manuell zugeordnete Fehlschläge {Scan-ID: Horde}
+HORDE_PATTERN = re.compile(r"^[ABPW][0-9]{3}$")  # wie scanner.config.HORDEN_PATTERN
 POLL_MS = 2000
 PAGE_SIZE = 500
-SLOW_SCAN_MS = 12000        # wie das Flag SLOW_SCAN des ScanLoggers
+SLOW_SCAN_MS = 2000         # wie das Flag SLOW_SCAN des ScanLoggers
 CHART_INTERVAL_S = 2.0      # Diagramme höchstens alle 2 s neu zeichnen
 DISK_INTERVAL_S = 30.0
 DETAIL_IMAGE_SIZE = (340, 190)
+DIALOG_IMAGE_SIZE = (520, 390)  # Bild beim Zuordnen: groß genug, um die Horden-ID auf dem Etikett zu lesen
+COPY_ICON = "⧉"
+IMAGE_RETENTION_CHOICES = (30, 50, 75, 100)  # wie scan_logger.IMAGE_RETENTION_CHOICES
+DEFAULT_IMAGE_RETENTION_DAYS = 100           # wie scan_logger.DEFAULT_IMAGE_RETENTION_DAYS
+PLANT_LOG_SUBDIR = "DataMatrixReader"         # wie scan_logger.PLANT_LOG_SUBDIR: <Anlagen-Ordner>\<Anlage>\DataMatrixReader
+LOAD_STEP_S = 1.0        # Anlagen-Ordner: Logs der nicht gewählten Anlagen höchstens so lange am Stück lesen
+FIRST_LOAD_STEP_S = 3.0  # beim Öffnen länger: ein kleiner Anlagen-Ordner erscheint gleich vollständig
+SEARCH_DEPTH = 5           # Anlagen höchstens so viele Ordnerebenen unter dem gewählten Ordner suchen
+SEARCH_BUDGET_S = 20.0     # tiefere Ebenen nur so lange durchsuchen (großes Netzlaufwerk ohne Reader-Logs)
+SEARCH_INTERVAL_S = 120.0  # so oft nach neuen Anlagen-Ordnern suchen; neue Anlagen darin erscheinen sofort
+SEARCH_THREADS = 16        # Ordner parallel auflisten: auf dem Netzlaufwerk dauert jeder Zugriff
+SKIP_DIRS = {"images", "system volume information"}  # nie Anlagen; auch Namen mit . $ ~ (z.B. ~snapshot)
+_RECORD_KEYS = itertools.count()
 
 # Tabellenspalten: (id, Überschrift, Breite, dehnbar)
 COLUMNS = (
     ("time", "Zeit", 118, False),
-    ("camera", "Kamera", 90, False),
+    ("camera", "Kamera", 130, False),
     ("code", "Ergebnis", 74, False),
     ("method", "Methode", 100, False),
     ("conf", "Konf.", 58, False),
@@ -97,8 +122,11 @@ SORT_KEYS = {
     "scan_id": lambda r: r.scan_id,
 }
 DESCENDING_FIRST = {"time", "conf", "duration", "flags"}
-DETAIL_FIELDS = ("Scan-ID", "Zeitstempel", "Kamera", "Endergebnis", "Methode", "Konfidenz", "DMTX", "OCR",
-                 "YOLO Conf", "Dauer", "Trigger", "Kamera-Modell", "Belichtung/Gain", "Version", "Flags")
+DETAIL_FIELDS = ("Scan-ID", "Zeitstempel", "Kamera", "Endergebnis", "Horde", "Methode", "Konfidenz", "DMTX",
+                 "OCR", "YOLO Conf", "Dauer", "Trigger", "Kamera-Modell", "Belichtung/Gain", "Version", "Flags")
+# Dauer pro Stufe im Scan-Log (scanner.timing.STAGES) in der Reihenfolge des Ablaufs
+STAGE_LABELS = (("yolo_wait_ms", "Warten auf YOLO"), ("yolo_ms", "YOLO"), ("zxing_ms", "zxing"),
+                ("module_ms", "Modul-Decoder"), ("frame_wait_ms", "Warten auf Kamerabild"), ("ocr_ms", "OCR"))
 
 
 def _load_config() -> dict:
@@ -110,8 +138,184 @@ def _load_config() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _saved_log_dirs() -> list[str | None]:
+    """Geladene Log-Ordner vom letzten Mal (None = Log-Verzeichnis der Anlage aus config.json, so auch ohne Datei)."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [None]
+    if not isinstance(data, dict):
+        return [None]
+    dirs = data.get("log_dirs")
+    if not isinstance(dirs, list):
+        dirs = [data.get("log_dir")]  # bis v29: ein Ordner
+    result = []
+    for path in dirs:
+        entry = os.path.normpath(path) if isinstance(path, str) and path.strip() else None
+        if entry not in result:
+            result.append(entry)
+    return result
+
+
+def _save_log_dirs(dirs: list[str | None]):
+    try:
+        _write_json_atomic(SETTINGS_FILE, {"log_dirs": dirs})
+    except OSError as e:
+        print(f"Log-Ordner nicht gespeichert ({SETTINGS_FILE}): {e}", file=sys.stderr)
+
+
 def _natural_key(text: str) -> list:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text)]
+
+
+# Schlüssel von Quellen und Auswahl beginnen mit dem geladenen Log-Ordner und „|“ (kommt in Pfaden nicht vor).
+# Quellen: „U:\WET-APS|APS4/cam1“ (Anlage/Kameraordner) bzw. „D:\Logs|cam1“ (Log-Verzeichnis ohne Anlagen);
+# „U:\WET-APS|APS4/*“ wählt alle Kameras der Anlage, „U:\|WET-APS\*“ alle Anlagen eines Anlagen-Ordners unter dem
+# Log-Ordner (die Anlagen heißen dann „U:\|WET-APS\APS4“) und „U:\WET-APS|*“ alles aus dem Log-Ordner.
+def _plant_key(plant: str) -> str:
+    return f"{plant}/*"
+
+
+def _is_plant_key(key: str) -> bool:
+    return key.endswith("/*")
+
+
+def _group_key(group: str) -> str:
+    return f"{group}\\*"
+
+
+def _is_group_key(key: str) -> bool:
+    return key.endswith("\\*")
+
+
+def _root_key(root: str) -> str:
+    return f"{root}|*"
+
+
+def _is_root_key(key: str) -> bool:
+    return key.endswith("|*")
+
+
+def _root_of(key: str) -> str:
+    """Geladener Log-Ordner einer Quelle oder Auswahl ("" für alle)."""
+    root, sep, _rest = key.partition("|")
+    return root if sep else ""
+
+
+def _plant_of(key: str) -> str:
+    """Anlage einer Quelle oder Auswahl ("" außerhalb eines Anlagen-Ordners)."""
+    plant, sep, _rest = key.partition("/")
+    return plant if sep else ""
+
+
+def _plant_name(plant: str) -> str:
+    """Anlage ohne die Ordner darüber, z.B. APS4 für U:\\|WET-APS\\APS4."""
+    return plant.partition("|")[2].rpartition("\\")[2]
+
+
+def _group_label(group: str) -> str:
+    return group.replace("\\", " › ")
+
+
+def _selection_prefix(key: str) -> str | None:
+    """Anfang der Quellen einer Auswahl, z.B. „…|APS4/“ oder „…|WET-APS\\“ (None: alle bzw. eine Quelle außerhalb
+    eines Anlagen-Ordners)."""
+    if _is_group_key(key) or _is_root_key(key):
+        return key[:-1]
+    plant = _plant_of(key)
+    return f"{plant}/" if plant else None
+
+
+def _unit_of(key: str) -> str:
+    """Log-Verzeichnis einer Quelle mit eigener Aufbewahrungsdauer und Zuordnungsdatei: ihre Anlage bzw. ihr
+    Log-Ordner („D:\\Logs|“), "" für alle."""
+    return _plant_of(key) or (f"{_root_of(key)}|" if _root_of(key) else "")
+
+
+def _source_folder(source: str) -> str:
+    """Kameraordner einer Quelle ("" = JSONL-Dateien direkt im Log-Verzeichnis)."""
+    plant = _plant_of(source)
+    return source[len(plant) + 1:] if plant else source.partition("|")[2]
+
+
+def _source_order(source: str) -> tuple:
+    folder = _source_folder(source)
+    return _natural_key(_plant_of(source)), folder == "", _natural_key(folder)
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _is_inside(path: str, folder: str) -> bool:
+    """path liegt (tiefer) im Ordner folder."""
+    return os.path.normcase(os.path.abspath(path)).startswith(
+        os.path.normcase(os.path.abspath(folder)).rstrip("\\") + "\\")
+
+
+def _folder_name(path: str) -> str:
+    return os.path.basename(os.path.normpath(path)) or os.path.splitdrive(path)[0] or path
+
+
+def _subdirs(path: str, deadline: float | None = None) -> list[tuple[str, str]]:
+    """Unterordner (Name, Pfad) ohne versteckte, System-, Snapshot- und Bildordner; nach deadline keine mehr."""
+    if deadline is not None and time.monotonic() > deadline:
+        return []
+    with os.scandir(path) as entries:
+        return [(e.name, e.path) for e in entries
+                if not e.name.startswith((".", "$", "~")) and e.name.lower() not in SKIP_DIRS and e.is_dir()]
+
+
+def _find_plant_folders(root: str, progress=None) -> dict[str, str]:
+    """
+    Anlagen-Ordner unter root (relativer Pfad, "" = root selbst → Ordner): Ordner, deren Anlagen Reader-Logs haben
+    (<Anlage>\\DataMatrixReader). Gesucht wird Ebene für Ebene bis zur ersten mit solchen Anlagen, höchstens
+    SEARCH_DEPTH Ebenen tief und SEARCH_BUDGET_S lang. Ist root nicht lesbar: OSError.
+    """
+    deadline = time.monotonic() + SEARCH_BUDGET_S
+    level = {"": root}
+    with ThreadPoolExecutor(SEARCH_THREADS) as pool:
+        for depth in range(1, SEARCH_DEPTH + 1):
+            limit = None if depth == 1 else deadline  # den gewählten Ordner und seine Unterordner immer ganz
+
+            def listing(path: str, limit: float | None = limit) -> list[tuple[str, str]]:
+                try:
+                    return _subdirs(path, limit)
+                except OSError:
+                    if limit is None:
+                        raise
+                    return []
+
+            def has_logs(item: tuple[str, str], limit: float | None = limit) -> bool:
+                return ((limit is None or time.monotonic() <= limit)
+                        and os.path.isdir(os.path.join(item[1], PLANT_LOG_SUBDIR)))
+
+            children: dict[str, tuple[str, str]] = {}  # relativer Pfad → (Elternordner, Ordner)
+            for parent, subdirs in zip(level, pool.map(listing, level.values())):
+                for name, path in subdirs:
+                    children[os.path.join(parent, name)] = (parent, path)
+            if progress is not None:
+                progress(f"Suche Anlagen ...  Ebene {depth}: {_fmt_int(len(children))} Ordner")
+            hits = pool.map(has_logs, children.values())
+            folders = {parent: level[parent] for (parent, _path), hit in zip(children.values(), hits) if hit}
+            if folders or not children or time.monotonic() > deadline:
+                return folders
+            level = {rel: path for rel, (_parent, path) in children.items()}
+    return {}
+
+
+def _folder_label(folder: str, several: bool) -> str:
+    """Name eines Kameraordners ohne Namen in config.json oder in den Logs, z.B. cam2 → Kamera 2."""
+    if folder == "":
+        return "Hauptverzeichnis" if several else "Standard-Kamera"
+    match = re.match(r"^(?:cam|camera)[_\s]*(\d+)$", folder, re.IGNORECASE)
+    return f"Kamera {match.group(1)}" if match else folder.capitalize()
+
+
+def _image_cutoffs(sources, retention: dict[str, int], now: float) -> dict[str, float]:
+    """Quelle → Zeitpunkt, vor dem ihre Bilder wegen der Aufbewahrungsdauer ihrer Anlage gelöscht sind."""
+    return {s: now - retention.get(_unit_of(s), DEFAULT_IMAGE_RETENTION_DAYS) * 86400 for s in sources}
 
 
 def _fmt_int(value: float) -> str:
@@ -120,6 +324,46 @@ def _fmt_int(value: float) -> str:
 
 def _fmt_pct(value: float) -> str:
     return f"{value:.1f}".replace(".", ",") + " %"
+
+
+def _fmt_duration(timing: dict) -> str:
+    """Gesamtdauer und Dauer pro Stufe; der Rest (Bildkopie, Zuschnitte, Auswertung ...) steht unter Sonstiges."""
+    total = int(timing.get("total_ms") or 0)
+    if "zxing_ms" not in timing:
+        return f"{_fmt_int(total)} ms\n(ohne Aufteilung, ältere Version)"
+    lines = [f"{_fmt_int(total)} ms"]
+    for key, label in STAGE_LABELS:
+        ms = int(timing.get(key) or 0)
+        if ms > 0:
+            lines.append(f"{label}: {_fmt_int(ms)} ms")
+    rest = total - sum(int(timing.get(key) or 0) for key, _label in STAGE_LABELS)
+    if rest > 0:
+        lines.append(f"Sonstiges: {_fmt_int(rest)} ms")
+    return "\n".join(lines)
+
+
+def _fmt_ocr(data: dict) -> str:
+    """OCR-Lesung eines Scans; ohne Lesung der Grund: nach gelesener DataMatrix läuft keine OCR."""
+    ocr = data.get("ocr") or {}
+    if ocr.get("text") or ocr.get("partial"):
+        return ocr.get("text") or ocr.get("partial")
+    result, timing = data.get("result") or {}, data.get("timing") or {}
+    module = result.get("module") or {}
+    if result.get("success") and module.get("tier") == "soft_text":
+        # Unscharfe DataMatrix: die Klarschrift wurde nur mit den Codebuch-Kandidaten verglichen
+        reading = module.get("text_reading")
+        return f"Klarschrift-Abgleich (frei gelesen: {reading})" if reading else "Klarschrift-Abgleich"
+    if result.get("success"):
+        return "Übersprungen (DataMatrix gelesen)"
+    if "zxing_ms" in timing and not timing.get("ocr_ms"):  # Dauer je Stufe geloggt: die OCR-Stufe lief nie
+        return "Nicht ausgeführt"
+    if result.get("method") == "Timeout":
+        return "Abgebrochen (Zeitlimit)"
+    return "Nicht lesbar"
+
+
+def _fmt_days(days: int) -> str:
+    return f"{days} Tage"
 
 
 def _fmt_ago(seconds: float) -> str:
@@ -150,14 +394,53 @@ def _disk_usage(path: str) -> tuple[float, float] | None:
     return usage.used / usage.total * 100, usage.free / 2**30
 
 
+def _disk_usages(paths: list[str]) -> list[tuple[str, float, float]]:
+    """Belegung der Laufwerke der geladenen Log-Ordner → [(Laufwerk, % belegt, GB frei)]."""
+    usages, seen = [], set()
+    for path in paths:
+        drive = os.path.splitdrive(path)[0] or path
+        if drive.lower() not in seen:
+            seen.add(drive.lower())
+            usage = _disk_usage(path)
+            if usage is not None:
+                usages.append((drive, *usage))
+    return usages
+
+
+def _thumbnail(path: str, size: tuple[int, int]) -> Image.Image | None:
+    """Verkleinertes Bild (None, wenn es nicht lesbar ist)."""
+    try:
+        with Image.open(path) as source:
+            source.draft("RGB", (size[0] * 2, size[1] * 2))  # JPEG direkt verkleinert dekodieren
+            image = source.convert("RGB")
+        image.thumbnail(size)
+        return image
+    except (OSError, ValueError):
+        return None
+
+
+def _short_path(path: str, limit: int = 44) -> str:
+    """Langer Pfad auf Laufwerk und letzte Ordner gekürzt, z.B. U:\\…\\Temp\\DataMatrixReader.logFiles."""
+    if len(path) <= limit:
+        return path
+    drive, rest = os.path.splitdrive(path)
+    parts = [part for part in re.split(r"[\\/]", rest) if part]
+    tail = parts[-1] if parts else ""
+    for part in reversed(parts[:-1]):
+        if len(drive) + len(part) + len(tail) + 4 > limit:
+            break
+        tail = f"{part}\\{tail}"
+    return f"{drive}\\…\\{tail}"
+
+
 # --------------------------------------------------------------------------- #
 #  Daten                                                                       #
 # --------------------------------------------------------------------------- #
 @dataclass(slots=True)
 class ScanRecord:
     """Kompakter Tabellen-Datensatz; der vollständige JSON-Datensatz steht ab `offset` in `path`."""
-    key: str
-    source: str        # Kamera-Ordner im Log-Verzeichnis ("" = Hauptverzeichnis)
+    key: str           # eindeutig über alle geladenen Log-Ordner (Zeile der Tabelle)
+    source: str        # Kameraordner mit Log-Ordner und Anlage davor, siehe _plant_key
     path: str
     offset: int
     epoch: float
@@ -171,6 +454,19 @@ class ScanRecord:
     total_ms: int
     has_image: bool
     search: str
+
+
+@dataclass(slots=True)
+class HordeStats:
+    """Scans einer Horde; Fehlschläge zählen nur, wenn sie ihr manuell zugeordnet wurden."""
+    code: str
+    verified: int = 0
+    unverified: int = 0  # gelesen, aber nicht verifiziert (Modulabgleich, OCR, ...)
+    failed: int = 0
+
+    @property
+    def scans(self) -> int:
+        return self.verified + self.unverified + self.failed
 
 
 @dataclass
@@ -196,18 +492,90 @@ class Stats:
     last: ScanRecord | None = None
 
 
+@dataclass(frozen=True)
+class Root:
+    """Ein geladener Log-Ordner, wie er gewählt wurde."""
+    entry: str | None      # None = Log-Verzeichnis der Anlage aus config.json
+    path: str = ""         # aufgelöster Ordner (leer, solange er nicht erreichbar ist)
+    error: str = ""
+    plants_mode: bool = False
+
+
 @dataclass
 class View:
-    """Ausschnitt für Kamera + Zeitraum mit fertig berechneten Kennzahlen (wird im Hintergrund erstellt)."""
+    """Ausschnitt für Auswahl + Zeitraum mit fertig berechneten Kennzahlen (wird im Hintergrund erstellt)."""
     params: tuple
     records: list      # neueste zuerst
     stats: Stats
     sources: list
     labels: dict
-    source_stats: dict  # Quelle → (Scans, Erfolge) im Zeitraum
+    source_stats: dict  # Quelle, Anlage, Anlagen-Ordner, Log-Ordner bzw. alle → (Scans, Erfolge) im Zeitraum
     total_loaded: int
-    log_dir: str
+    roots: list         # Root je geladenem Log-Ordner, auch nicht erreichbare
     load_s: float
+    hordes: list        # HordeStats der Auswahl im Zeitraum
+    unassigned: int     # Fehlschläge ohne zugeordnete Horde
+    assignments: dict   # Scan-ID → manuell zugeordnete Horde (wird ersetzt, nie verändert)
+    retention: dict     # Log-Verzeichnis (_unit_of) → Aufbewahrungsdauer der Bilder in Tagen
+    retention_dir: str | None  # Log-Verzeichnis, für das „Bilder löschen nach“ gilt (None: keins gewählt)
+    rows: list = field(default_factory=list)    # Seitenleiste: (Schlüssel, Schlüssel der Zeilen darüber)
+    plants_mode: bool = False
+    plants: dict = field(default_factory=dict)         # Anlage → ihre Quellen
+    groups: dict = field(default_factory=dict)         # Anlagen-Ordner (Log-Ordner|relativer Pfad) → Anlagen
+    plant_dirs: dict = field(default_factory=dict)     # Anlage → ihr Ordner
+    camera_labels: dict = field(default_factory=dict)  # Quelle einer Anlage → Kameraname unter der Anlage
+    pending: frozenset = frozenset()  # Anlagen, deren Logs noch gelesen werden
+    loaded: float = 1.0               # Anteil der gelesenen Log-Daten
+
+    @property
+    def retention_days(self) -> int:
+        """Aufbewahrungsdauer der Bilder der gewählten Anlage bzw. des Log-Verzeichnisses."""
+        return self.retention_of(self.params[1])
+
+    def retention_of(self, source: str) -> int:
+        return self.retention.get(_unit_of(source), DEFAULT_IMAGE_RETENTION_DAYS)
+
+    def image_kept(self, record: ScanRecord) -> bool:
+        return _image_kept(record, time.time() - self.retention_of(record.source) * 86400)
+
+
+def _image_kept(record: ScanRecord, cutoff: float) -> bool:
+    """Bild gespeichert und noch nicht wegen der Aufbewahrungsdauer gelöscht (Scan jünger als cutoff)."""
+    return record.has_image and record.epoch >= cutoff
+
+
+def _record_log_dir(record: ScanRecord) -> str:
+    """Log-Verzeichnis (der Anlage), zu dem der Datensatz gehört."""
+    folder = os.path.dirname(record.path)
+    return os.path.dirname(folder) if _source_folder(record.source) else folder
+
+
+def _read_assignments(path: str) -> dict[str, str]:
+    """Zuordnungsdatei → {Scan-ID: Horde}; fehlt sie, wurde noch nichts zugeordnet."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} enthält keine Zuordnungen")
+    return {str(scan_id): str(code) for scan_id, code in data.items()}
+
+
+def _write_json_atomic(path: str, data):
+    """Temporäre Datei + Austausch: ein Absturz oder Netzwerkfehler hinterlässt nie eine halbe Datei."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    for _attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # ein anderer Log Analyzer liest die Datei gerade
+            time.sleep(0.05)
+    os.replace(tmp, path)
 
 
 def _rewrite_jsonl(path: str, lines: list[bytes], read_until: int):
@@ -232,61 +600,163 @@ def _rewrite_jsonl(path: str, lines: list[bytes], read_until: int):
 
 
 class LogStore:
-    """JSONL-Logs eines Log-Verzeichnisses (ein Unterordner pro Kamera); refresh() liest nur neue Zeilen."""
+    """
+    JSONL-Logs eines Log-Verzeichnisses (ein Unterordner pro Kamera) oder eines Anlagen-Ordners
+    (<Anlage>\\DataMatrixReader\\<Kamera>, Quellen wie U:\\WET-APS|APS4/cam1); refresh() liest nur neue Zeilen.
+    Liegen die Anlagen-Ordner tiefer als log_dir, heißen die Anlagen nach ihrem Pfad darunter (U:\\|WET-APS\\APS4).
+    """
 
-    def __init__(self, log_dir: str, camera_names: dict[str, str]):
+    def __init__(self, log_dir: str, camera_names: dict[str, str], plants_mode: bool = False,
+                 folders: dict[str, str] | None = None, search: bool = False, root_plant: bool = False):
+        """folders: Anlagen-Ordner (relativer Pfad → Ordner); search: später erneut danach suchen;
+        root_plant: log_dir ist selbst eine Anlage."""
         self.log_dir = log_dir
+        self.prefix = f"{log_dir}|"           # Anfang aller Schlüssel dieses Log-Ordners
+        self.plants_mode = plants_mode
         self.records: list[ScanRecord] = []   # neueste zuerst; wird bei Änderungen ersetzt, nie verändert
         self.sources: list[str] = []
-        self._camera_names = camera_names
+        self.plants: list[str] = []           # alle Unterordner der Anlagen-Ordner, auch ohne Logs
+        self.groups: dict[str, list[str]] = {}  # Anlagen-Ordner (relativer Pfad) → seine Anlagen
+        self.plant_dirs: dict[str, str] = {}  # Anlage → ihr Ordner
+        self.pending: set[str] = set()        # Anlagen, deren Logs noch nicht fertig gelesen sind
+        self.loaded = 1.0                     # Anteil der gelesenen Log-Daten
+        self.bytes_total = self.bytes_read = 0
+        self._camera_names = camera_names     # Quelle → Kameraname laut config.json (nur die eigene Anlage)
+        self._log_names: dict[str, str] = {}  # Quelle → Kameraname aus dem neuesten Datensatz
+        self._files: dict[str, str] = {}      # JSONL-Datei → Quelle (letzte Suche)
         self._read_until: dict[str, int] = {}
         self._by_file: dict[str, list[ScanRecord]] = {}
-        self._keys = itertools.count()
         self._dirty = False
+        self._folders = dict(folders or {})
+        self._root_plant = self.prefix + _folder_name(log_dir) if root_plant else None
+        self._next_search = time.monotonic() + SEARCH_INTERVAL_S if search else float("inf")
 
-    def label(self, source: str) -> str:
-        if source == ALL_SOURCES:
-            return "Alle Kameras"
-        if source == "":
-            return "Hauptverzeichnis" if len(self.sources) > 1 else "Standard-Kamera"
-        name = self._camera_names.get(source.lower())
+    def dir_of(self, plant: str) -> str:
+        """Log-Verzeichnis einer Anlage ("" = log_dir außerhalb eines Anlagen-Ordners)."""
+        if not plant:
+            return self.log_dir
+        return os.path.join(self.plant_dirs.get(plant) or self.log_dir, PLANT_LOG_SUBDIR)
+
+    def label(self, key: str) -> str:
+        """Name einer Quelle oder Auswahl für Tabelle, Details und Export, z.B. Kamera APS4-Front."""
+        if key == ALL_SOURCES:
+            return "Alle Anlagen" if self.plants_mode else "Alle Kameras"
+        if _is_root_key(key):
+            return _short_path(self.log_dir)
+        if _is_group_key(key):
+            return f"Ordner {_group_label(key[len(self.prefix):-2])}"
+        if _is_plant_key(key):
+            return f"Anlage {_plant_name(_plant_of(key))}"
+        name = self._camera_names.get(key.lower()) or self._log_names.get(key)
         if name:
-            return name
-        match = re.match(r"^(?:cam|camera)[_\s]*(\d+)$", source, re.IGNORECASE)
-        return f"Kamera {match.group(1)}" if match else source.capitalize()
+            return f"Kamera {name}"
+        plant = _plant_of(key)
+        if plant:
+            return f"{_plant_name(plant)} · {self.camera_label(key)}"
+        return _folder_label(_source_folder(key), len(self.sources) > 1)
 
-    def _discover(self) -> dict[str, str]:
-        """JSONL-Dateien → Quelle; durchsucht nur Hauptordner und Kameraordner, nie die Bildordner."""
+    def camera_label(self, source: str) -> str:
+        """Kameraname unter seiner Anlage in der Seitenleiste, z.B. Front für APS4-Front."""
+        name = self._camera_names.get(source.lower()) or self._log_names.get(source)
+        if name:
+            prefix = f"{_plant_name(_plant_of(source))}-".lower()
+            return name[len(prefix):] if name.lower().startswith(prefix) and len(name) > len(prefix) else name
+        return _folder_label(_source_folder(source), True)
+
+    def _search(self, progress=None):
+        """Neue Anlagen-Ordner aufnehmen; bekannte bleiben (ein kurz nicht lesbarer Ordner verschwindet nicht)."""
+        started = time.monotonic()
+        try:
+            self._folders.update(_find_plant_folders(self.log_dir, progress))
+        except OSError:
+            pass  # gewählter Ordner kurz nicht lesbar: nächstes Mal
+        self._next_search = time.monotonic() + max(SEARCH_INTERVAL_S, 10 * (time.monotonic() - started))
+
+    def _list_plants(self) -> bool:
+        """Anlagen = Unterordner der Anlagen-Ordner (wie im Reader) → False, wenn keiner lesbar war."""
+        if self._root_plant is not None:
+            self.groups, self.plant_dirs = {"": [self._root_plant]}, {self._root_plant: self.log_dir}
+            self.plants = [self._root_plant]
+            return True
+        groups, plant_dirs, readable = {}, {}, False
+        for group in sorted(self._folders, key=_natural_key):
+            try:
+                subdirs = _subdirs(self._folders[group])
+                readable = True
+            except FileNotFoundError:
+                if os.path.isdir(self.log_dir):
+                    continue  # Anlagen-Ordner gelöscht
+                subdirs = None
+            except OSError:  # Netzlaufwerk kurz weg: letzter Stand gilt
+                subdirs = None
+            if subdirs is None:
+                groups[group] = self.groups.get(group, [])
+                plant_dirs.update({plant: self.plant_dirs[plant] for plant in groups[group]})
+                continue
+            plants = {self.prefix + os.path.join(group, name): path for name, path in subdirs}
+            plant_dirs.update(plants)
+            groups[group] = sorted(plants, key=_natural_key)
+        if not readable and self._folders:
+            return False
+        self.groups, self.plant_dirs = groups, plant_dirs
+        self.plants = [plant for plants in groups.values() for plant in plants]
+        return True
+
+    def _discover(self, progress=None) -> dict[str, str]:
+        """JSONL-Dateien → Quelle; im Anlagen-Ordner sind alle Unterordner Anlagen (wie im Reader)."""
+        if self.plants_mode:
+            if time.monotonic() >= self._next_search:
+                self._search(progress)
+            if not self._list_plants():  # Netzlaufwerk kurz weg: letzter Stand gilt
+                return self._files
+            found = [self._discover_dir(self.dir_of(plant), f"{plant}/") for plant in self.plants]
+        else:
+            found = [self._discover_dir(self.log_dir, self.prefix)]
+        self._files = {path: source for files, _sources in found for path, source in files.items()}
+        self.sources = sorted({source for _files, sources in found for source in sources}, key=_source_order)
+        return self._files
+
+    def _discover_dir(self, path: str, prefix: str) -> tuple[dict[str, str], set[str]]:
+        """JSONL-Dateien → Quelle und Quellen eines Log-Verzeichnisses; nur Hauptordner und Kameraordner, nie die
+        Bildordner. Ist das Verzeichnis kurz nicht lesbar, gilt dort der letzte Stand."""
         files: dict[str, str] = {}
         sources = set()
         try:
-            entries = list(os.scandir(self.log_dir))
+            entries = list(os.scandir(path))
+        except FileNotFoundError:
+            return files, sources
         except OSError:
-            entries = []
+            return ({p: s for p, s in self._files.items() if s.startswith(prefix)},
+                    {s for s in self.sources if s.startswith(prefix)})
         for entry in entries:
             try:
                 if entry.is_file():
                     if entry.name.endswith(".jsonl"):
-                        files[entry.path] = ""
-                        sources.add("")
+                        files[entry.path] = prefix
+                        sources.add(prefix)
                 elif entry.is_dir() and entry.name.lower() != "images":
+                    source = prefix + entry.name
                     found = False
                     for sub in os.scandir(entry.path):
                         if sub.name.endswith(".jsonl") and sub.is_file():
-                            files[sub.path] = entry.name
+                            files[sub.path] = source
                             found = True
                     if found or entry.name.lower().startswith("cam"):
-                        sources.add(entry.name)
+                        sources.add(source)
             except OSError:
                 continue
-        self.sources = sorted(sources, key=lambda s: (s == "", _natural_key(s)))
-        return files
+        return files, sources
 
-    def refresh(self, progress=None) -> bool:
-        """Liest neue und geänderte Dateien ein → True, wenn sich Datensätze oder Quellen geändert haben."""
-        old_sources = self.sources
-        files = self._discover()
-        changed = self._dirty or self.sources != old_sources
+    def refresh(self, progress=None, priority: str | None = None, step_s: float = LOAD_STEP_S) -> bool:
+        """
+        Liest neue und geänderte Dateien ein → True, wenn sich Datensätze oder Quellen geändert haben.
+        Im Anlagen-Ordner werden die Logs der Quellen, die mit `priority` beginnen (gewählte Anlage bzw. gewählter
+        Anlagen-Ordner, siehe _selection_prefix), vollständig gelesen, die der übrigen Anlagen höchstens step_s lang;
+        den Rest (self.pending) liest der nächste Aufruf weiter.
+        """
+        old = (self.sources, self.plants)
+        files = self._discover(progress)
+        changed = self._dirty or (self.sources, self.plants) != old
         self._dirty = False
         for path in list(self._read_until):
             if path not in files:
@@ -294,31 +764,54 @@ class LogStore:
                 self._by_file.pop(path, None)
                 changed = True
 
-        work = []
+        work, sizes = [], {}
         for path, source in files.items():
             try:
                 size = os.path.getsize(path)
             except OSError:
                 continue
+            sizes[path] = size
             done = self._read_until.get(path)
             if done is None or size < done:  # neu oder gekürzt (z.B. nach dem Löschen) → komplett lesen
                 changed = changed or done is not None
                 self._by_file[path] = []
-                done = 0
+                self._read_until[path] = done = 0
             if size > done:
                 work.append((path, source, done, size))
 
+        def selected(source: str) -> bool:
+            return priority is not None and source.startswith(priority)
+
+        if self.plants_mode:
+            work.sort(key=lambda item: not selected(item[1]))  # gewählte Anlage(n) zuerst
+
         total_bytes = sum(size - start for _, _, start, size in work) or 1
         read_bytes = 0
+        deadline = None
+        pending = set()
         for path, source, start, size in work:
+            background = self.plants_mode and not selected(source)
+            if background:
+                if deadline is None:
+                    deadline = time.monotonic() + step_s
+                elif time.monotonic() >= deadline:
+                    pending.add(_plant_of(source))
+                    continue
+
             def report(done_in_file, base=read_bytes):
                 if progress is not None:
                     progress(min(1.0, (base + done_in_file) / total_bytes))
-            new_records = self._read(path, source, start, report)
+            new_records, complete = self._read(path, source, start, report, deadline if background else None)
+            if not complete:
+                pending.add(_plant_of(source))
             read_bytes += size - start
             if new_records:
                 self._by_file[path].extend(new_records)
                 changed = True
+        self.pending = pending
+        self.bytes_total = sum(sizes.values())
+        self.bytes_read = sum(min(self._read_until.get(p, 0), s) for p, s in sizes.items())
+        self.loaded = self.bytes_read / (self.bytes_total or 1)
 
         if changed:
             merged = [record for records in self._by_file.values() for record in records]
@@ -326,11 +819,15 @@ class LogStore:
             self.records = merged
         return changed
 
-    def _read(self, path: str, source: str, start: int, report) -> list[ScanRecord]:
+    def _read(self, path: str, source: str, start: int, report,
+              deadline: float | None = None) -> tuple[list[ScanRecord], bool]:
+        """→ (neue Datensätze, bis zum Ende gelesen); nach deadline (time.monotonic) endet es an einer Zeilengrenze."""
         records = []
         offset = start
         label = self.label(source)
         next_report = start + 4 * 2**20
+        next_check = start + 2**18
+        complete = True
         try:
             with open(path, "rb") as f:
                 f.seek(start)
@@ -344,10 +841,15 @@ class LogStore:
                     if offset >= next_report:
                         report(offset - start)
                         next_report = offset + 4 * 2**20
+                    if deadline is not None and offset >= next_check:
+                        if time.monotonic() >= deadline:
+                            complete = False
+                            break
+                        next_check = offset + 2**18
         except OSError:
             pass
         self._read_until[path] = offset
-        return records
+        return records, complete
 
     def _parse(self, raw: bytes, source: str, label: str, path: str, offset: int) -> ScanRecord | None:
         try:
@@ -372,8 +874,11 @@ class LogStore:
         scan_id = str(data.get("scan_id") or "")
         method = sys.intern(str(result.get("method") or "Fehler"))
         flags = tuple(sys.intern(str(flag)) for flag in quality.get("flags") or ())
+        camera = (data.get("meta") or {}).get("camera_name")
+        if camera:
+            self._log_names[source] = str(camera)
         return ScanRecord(
-            key=str(next(self._keys)), source=source, path=path, offset=offset, epoch=epoch,
+            key=str(next(_RECORD_KEYS)), source=source, path=path, offset=offset, epoch=epoch,
             scan_id=scan_id, code=code, success=bool(result.get("success")), method=method,
             confidence=confidence, grade=sys.intern(str(quality.get("grade") or "D")), flags=flags,
             total_ms=total_ms, has_image=bool((data.get("image") or {}).get("path")),
@@ -393,7 +898,8 @@ class LogStore:
             return data
         return None
 
-    def load_full_many(self, records: list[ScanRecord]) -> dict[tuple[str, int], dict]:
+    @staticmethod
+    def load_full_many(records: list[ScanRecord]) -> dict[tuple[str, int], dict]:
         """Vollständige Datensätze vieler Records, pro Datei in einem Durchlauf gelesen."""
         wanted: dict[str, set[int]] = {}
         for record in records:
@@ -417,8 +923,10 @@ class LogStore:
     def delete(self, records: list[ScanRecord]) -> tuple[int, int]:
         """Entfernt Datensätze samt gespeicherten Bildern aus den JSONL-Dateien → (Datensätze, Bilder)."""
         targets: dict[str, dict[int, str]] = {}
+        log_dirs: dict[str, str] = {}
         for record in records:
             targets.setdefault(record.path, {})[record.offset] = record.scan_id
+            log_dirs[record.path] = _record_log_dir(record)
         removed = images = 0
         for path, by_offset in targets.items():
             keep = []
@@ -434,7 +942,7 @@ class LogStore:
                             data = None
                         if isinstance(data, dict) and str(data.get("scan_id") or "") == scan_id:
                             removed += 1
-                            images += self._delete_image(path, data)
+                            images += self._delete_image(path, data, log_dirs[path])
                             continue
                     keep.append(raw)
             _rewrite_jsonl(path, keep, offset)
@@ -443,11 +951,12 @@ class LogStore:
             self._dirty = True
         return removed, images
 
-    def _delete_image(self, jsonl_path: str, data: dict) -> int:
+    @staticmethod
+    def _delete_image(jsonl_path: str, data: dict, log_dir: str) -> int:
         relative = (data.get("image") or {}).get("path")
         if not relative:
             return 0
-        for candidate in (os.path.join(os.path.dirname(jsonl_path), relative), os.path.join(self.log_dir, relative)):
+        for candidate in (os.path.join(os.path.dirname(jsonl_path), relative), os.path.join(log_dir, relative)):
             if os.path.isfile(candidate):
                 try:
                     os.remove(candidate)
@@ -489,7 +998,9 @@ def _trend(records: list[ScanRecord], range_key: str, start: float | None, now: 
     return Trend(labels, ok, fail, unit)
 
 
-def compute_stats(records: list[ScanRecord], range_key: str, start: float | None, now: float) -> Stats:
+def compute_stats(records: list[ScanRecord], range_key: str, start: float | None, now: float,
+                  image_cutoffs: dict[str, float] | None = None) -> Stats:
+    """image_cutoffs: Quelle → Zeitpunkt, vor dem ihre Bilder gelöscht sind (sonst Standard-Aufbewahrungsdauer)."""
     stats = Stats()
     if not records:
         return stats
@@ -500,7 +1011,9 @@ def compute_stats(records: list[ScanRecord], range_key: str, start: float | None
     stats.avg_ms = sum(durations) / total
     stats.median_ms = durations[total // 2]
     stats.p95_ms = durations[min(total - 1, int(total * 0.95))]
-    stats.images = sum(1 for r in records if r.has_image)
+    cutoffs = image_cutoffs or {}
+    default_cutoff = now - DEFAULT_IMAGE_RETENTION_DAYS * 86400
+    stats.images = sum(1 for r in records if _image_kept(r, cutoffs.get(r.source, default_cutoff)))
     stats.grades = Counter(r.grade for r in records)
     stats.methods = Counter(r.method for r in records)
     stats.flags = Counter(flag for r in records for flag in r.flags if flag != "IMAGE_SAVED")
@@ -509,11 +1022,59 @@ def compute_stats(records: list[ScanRecord], range_key: str, start: float | None
     return stats
 
 
-def build_view(store: LogStore, params: tuple, load_s: float) -> View:
-    source, range_key = params
+def compute_hordes(records: list[ScanRecord], assignments: dict[str, str]) -> tuple[list[HordeStats], int]:
+    """Scans je Horde → (Horden, Fehlschläge ohne zugeordnete Horde)."""
+    hordes: dict[str, HordeStats] = {}
+    unassigned = 0
+    for record in records:
+        code = record.code if record.success else assignments.get(record.scan_id)
+        if not code:
+            unassigned += not record.success
+            continue
+        horde = hordes.get(code)
+        if horde is None:
+            horde = hordes[code] = HordeStats(code)
+        if not record.success:
+            horde.failed += 1
+        elif record.method == "Verifiziert":
+            horde.verified += 1
+        else:
+            horde.unverified += 1
+    return list(hordes.values()), unassigned
+
+
+def _sidebar_rows(stores: list[LogStore], plants: dict[str, list[str]]) -> list[tuple[str, tuple[str, ...]]]:
+    """Zeilen der Seitenleiste mit den Zeilen darüber: Log-Ordner (ab zwei), Anlagen-Ordner (wenn tiefer als der
+    Log-Ordner), Anlagen und Kameras."""
+    rows = [(ALL_SOURCES, ())]
+    for store in stores:
+        top = (_root_key(store.log_dir),) if len(stores) > 1 else ()
+        rows += [(key, ()) for key in top]
+        if not store.plants_mode:
+            rows += [(source, top) for source in store.sources]
+            continue
+        for group, members in store.groups.items():
+            above = top
+            if "" not in store.groups:
+                above = (*top, _group_key(store.prefix + group))
+                rows.append((above[-1], top))
+            for plant in members:
+                rows.append((_plant_key(plant), above))
+                rows += [(source, (*above, _plant_key(plant))) for source in plants[plant]]
+    return rows
+
+
+def build_view(stores: list[LogStore], records: list[ScanRecord], params: tuple, load_s: float,
+               assignments: dict[str, str], retention: dict[str, int] | None = None, roots: list | None = None) -> View:
+    """
+    params = (Log-Ordner, Auswahl, Zeitraum); Auswahl: alle, ein Log-Ordner (_root_key), ein Anlagen-Ordner
+    (_group_key), eine Anlage (_plant_key) oder eine Quelle. records: Datensätze aller Log-Ordner, neueste zuerst.
+    """
+    _dirs, source, range_key = params
+    retention = retention or {}
     now = time.time()
     start = _range_start(range_key, now)
-    records = store.records
+    total_loaded = len(records)
     if start is not None:
         records = records[:bisect.bisect_right(records, -start, key=lambda r: -r.epoch)]
 
@@ -525,51 +1086,279 @@ def build_view(store: LogStore, params: tuple, load_s: float) -> View:
     source_stats = {s: (counts[s], successes[s]) for s in counts}
     source_stats[ALL_SOURCES] = (len(records), sum(successes.values()))
 
-    if source != ALL_SOURCES:
+    def total(key: str, sources):
+        source_stats[key] = (sum(counts[s] for s in sources), sum(successes[s] for s in sources))
+
+    sources = [s for store in stores for s in store.sources]
+    plants = {plant: [s for s in store.sources if _plant_of(s) == plant] for store in stores for plant in store.plants}
+    groups = {store.prefix + group: list(members) for store in stores for group, members in store.groups.items()}
+    for plant, members in plants.items():
+        total(_plant_key(plant), members)
+    for group, members in groups.items():
+        if not group.endswith("|"):
+            total(_group_key(group), [s for plant in members for s in plants[plant]])
+    for store in stores:
+        total(_root_key(store.log_dir), store.sources)
+
+    if _is_plant_key(source) or _is_group_key(source) or _is_root_key(source):
+        prefix = _selection_prefix(source)  # „…|APS4/“, „…|WET-APS\“ bzw. „…|“
+        records = [r for r in records if r.source.startswith(prefix)]
+    elif source != ALL_SOURCES:
         records = [r for r in records if r.source == source]
-    labels = {s: store.label(s) for s in (ALL_SOURCES, *store.sources)}
-    return View(params, records, compute_stats(records, range_key, start, now), list(store.sources), labels,
-                source_stats, len(store.records), store.log_dir, load_s)
+    rows = _sidebar_rows(stores, plants)
+    by_root = {store.log_dir: store for store in stores}
+    labels = {key: by_root[_root_of(key)].label(key) for key, _parents in rows if key != ALL_SOURCES}
+    labels[ALL_SOURCES] = stores[0].label(ALL_SOURCES) if len(stores) == 1 else (
+        "Alle Log-Ordner" if stores else "Alle Kameras")
+    # „Bilder löschen nach“ gilt je Anlage bzw. je Log-Ordner ohne Anlagen
+    units = {plant: store.dir_of(plant) for store in stores for plant in store.plants if plants[plant]}
+    units.update({store.prefix: store.log_dir for store in stores if not store.plants_mode})
+    if source == ALL_SOURCES:
+        retention_dir = units.get(stores[0].prefix) if len(stores) == 1 else None
+    else:
+        retention_dir = units.get(_unit_of(source))
+    cutoffs = _image_cutoffs(sources, retention, now)
+    hordes, unassigned = compute_hordes(records, assignments)
+    return View(
+        params=params, records=records, stats=compute_stats(records, range_key, start, now, cutoffs),
+        sources=sources, labels=labels, source_stats=source_stats, total_loaded=total_loaded,
+        roots=list(roots or []), load_s=load_s, hordes=hordes, unassigned=unassigned, assignments=assignments,
+        retention=retention, retention_dir=retention_dir, rows=rows,
+        plants_mode=any(store.plants_mode for store in stores), plants=plants, groups=groups,
+        plant_dirs={plant: path for store in stores for plant, path in store.plant_dirs.items()},
+        camera_labels={s: store.camera_label(s) for store in stores if store.plants_mode for s in store.sources},
+        pending=frozenset(plant for store in stores for plant in store.pending),
+        loaded=sum(store.bytes_read for store in stores) / (sum(store.bytes_total for store in stores) or 1),
+    )
 
 
-def _open_store() -> LogStore:
+def _open_store(log_dir: str | None, progress=None) -> LogStore:
+    """
+    Logs aus log_dir (None = Log-Verzeichnis der Anlage aus config.json). Der Ordner kann eine Anlage, ein
+    Anlagen-Ordner (z.B. U:\\WET-APS), ein Ordner darüber (Anlagen-Ordner werden gesucht, siehe _find_plant_folders),
+    ein Reader-Log-Verzeichnis oder ein Kameraordner sein.
+    """
     import scan_logger  # lädt OpenCV, daher erst hier im Hintergrund-Thread
     config = _load_config()
-    log_dir = scan_logger.resolve_log_directory(config.get("log_dir") or DEFAULT_LOG_DIR)
-    names = {str(c["id"]).lower(): str(c["name"]) for c in config.get("cameras") or []
-             if isinstance(c, dict) and c.get("id") and c.get("name")}
-    return LogStore(log_dir, names)
+    plant = scan_logger.plant_name(config)
+    if log_dir is None and not plant:
+        log_dir = scan_logger.plants_dir(config)  # keine Anlage eingetragen (z.B. Büro-PC): alle Anlagen
+    if log_dir is None:
+        log_dir = configured = scan_logger.resolve_log_directory(scan_logger.plant_log_dir(config))
+    elif not os.path.isdir(log_dir):
+        raise FileNotFoundError(f"Ordner nicht erreichbar: {_short_path(log_dir)}")
+    else:
+        # nicht auflösen: ohne Laufwerk U: legt resolve_log_directory Ausweichordner auf anderen Laufwerken an
+        configured = scan_logger.plant_log_dir(config)
+    log_dir = os.path.normpath(log_dir)  # „/“ würde die Schlüssel zerlegen (siehe _plant_key)
+    prefix = f"{log_dir}|"
+    names = {}  # Kameraordner der eigenen Anlage → Name laut config.json
+    cameras = [c for c in config.get("cameras") or [] if isinstance(c, dict)]
+    for number, camera in enumerate(cameras, start=1):
+        cam_id = str(camera.get("id") or f"cam{number}").lower()
+        names[cam_id] = scan_logger.camera_full_name(plant, scan_logger.camera_name(camera, number))
+    # Die Kameranamen der Config gelten nur für die eigene Anlage (andere Ordner und Anlagen: Namen aus den Logs)
+    plants_dir = scan_logger.plants_dir(config)
+    own = None  # eigene Anlage, benannt wie im gewählten Ordner (z.B. APS4 oder WET-APS\APS4)
+    if plant:
+        own_dir = os.path.join(plants_dir, plant)
+        try:
+            own = _folder_name(log_dir) if _same_path(own_dir, log_dir) else os.path.relpath(own_dir, log_dir)
+        except ValueError:  # anderes Laufwerk
+            own = None
+        if own and (own == ".." or own.startswith("..\\")):
+            own = None
+    plant_names = {f"{prefix}{own}/{cam_id}".lower(): name for cam_id, name in names.items()} if own else {}
+
+    if os.path.isdir(os.path.join(log_dir, PLANT_LOG_SUBDIR)):  # der Ordner einer Anlage
+        return LogStore(log_dir, plant_names, plants_mode=True, root_plant=True)
+    if _same_path(log_dir, plants_dir):  # eingestellter Anlagen-Ordner: alle Unterordner, auch ohne Logs
+        return LogStore(log_dir, plant_names, plants_mode=True, folders={"": log_dir})
+    folders = _find_plant_folders(log_dir, progress)
+    if not folders:
+        own_names = {f"{prefix}{cam_id}".lower(): name for cam_id, name in names.items()}
+        single = LogStore(log_dir, own_names if _same_path(log_dir, configured) else {})
+        if single._discover_dir(log_dir, prefix)[1]:  # Reader-Log-Verzeichnis oder Kameraordner
+            return single
+    # Anlagen-Ordner darunter (oder noch keiner: die Suche läuft regelmäßig weiter)
+    return LogStore(log_dir, plant_names, plants_mode=True, folders=folders, search=True)
 
 
 class LogService:
     """Wird nur im Hintergrund-Thread benutzt: Einlesen, Kennzahlen, Löschen und Export."""
 
     def __init__(self):
-        self.store: LogStore | None = None
+        self.stores: dict[str | None, LogStore] = {}  # gewählter Log-Ordner (None = aus config.json) → seine Logs
+        self.errors: dict[str | None, str] = {}       # nicht erreichbare Log-Ordner → Meldung
         self._params = None
         self._disk_checked = -DISK_INTERVAL_S
+        self._assignments: dict[str, str] = {}
+        # Zuordnungsdatei je Log-Verzeichnis → ((mtime, Größe) beim Lesen, {Scan-ID: Horde})
+        self._assignment_files: dict[str, tuple] = {}
+        self.retention: dict[str, int] = {}  # Log-Verzeichnis (_unit_of) → Aufbewahrungsdauer der Bilder
+        self._merged: tuple[tuple, list] = ((), [])  # (Datensatzlisten der Log-Ordner, zusammengeführt)
 
-    def refresh(self, params: tuple, progress) -> tuple[View | None, tuple | None]:
+    def refresh(self, params: tuple, progress) -> tuple[View | None, list | None, bool]:
+        """→ (neue Ansicht oder None, Laufwerksbelegung oder None, Logs weiterer Anlagen noch zu lesen).
+        params[0]: gewählte Log-Ordner; neue werden geöffnet, nicht mehr gewählte verworfen."""
         started = time.perf_counter()
-        if self.store is None:
-            self.store = _open_store()
-        changed = self.store.refresh(progress)
+        dirs, source, _range_key = params
+        removed = [entry for entry in self.stores if entry not in dirs]
+        for entry in removed:
+            del self.stores[entry]
+        self.errors = {entry: error for entry, error in self.errors.items() if entry in dirs}
+        opened = set()
+        for entry in dirs:
+            if entry in self.stores:
+                continue
+            try:
+                store = _open_store(entry, progress)
+            except OSError as e:  # z.B. Laufwerk nicht verbunden: beim nächsten Mal erneut versuchen
+                self.errors[entry] = str(e)
+                continue
+            if any(_same_path(store.log_dir, other.log_dir) for other in self.stores.values()):
+                self.errors[entry] = f"Bereits geladen: {_short_path(store.log_dir)}"
+                continue
+            self.stores[entry], opened = store, opened | {entry}
+            self.errors.pop(entry, None)
+        if opened or removed:
+            self._params = None
+            self._disk_checked = -DISK_INTERVAL_S
+        stores = [self.stores[entry] for entry in dirs if entry in self.stores]
+        was_loading = any(store.pending for store in stores)
+        changed = False
+        for entry in dirs:
+            if entry in self.stores:
+                step = FIRST_LOAD_STEP_S if entry in opened else LOAD_STEP_S
+                changed = self.stores[entry].refresh(progress, _selection_prefix(source), step) or changed
+        changed = self._reload_assignments() or changed
         disk = None
-        if time.monotonic() - self._disk_checked >= DISK_INTERVAL_S:
+        if time.monotonic() - self._disk_checked >= DISK_INTERVAL_S or self.retention.keys() != self._log_dirs().keys():
             self._disk_checked = time.monotonic()
-            disk = _disk_usage(self.store.log_dir)
+            disk = _disk_usages([store.log_dir for store in stores])
+            changed = self._reload_retention() or changed  # auch von einem anderen Rechner geändert
+        loading = any(store.pending for store in stores)
         view = None
-        if changed or params != self._params:
+        if changed or loading or was_loading or params != self._params:
             self._params = params
-            view = build_view(self.store, params, time.perf_counter() - started)
-        return view, disk
+            roots = [Root(entry, self.stores[entry].log_dir, plants_mode=self.stores[entry].plants_mode)
+                     if entry in self.stores else Root(entry, error=self.errors.get(entry, "")) for entry in dirs]
+            view = build_view(stores, self._records(stores), params, time.perf_counter() - started,
+                              self._assignments, self.retention, roots)
+        return view, disk, loading
+
+    def _records(self, stores: list[LogStore]) -> list[ScanRecord]:
+        """Datensätze aller Log-Ordner, neueste zuerst (nur neu zusammengeführt, wenn sich einer geändert hat)."""
+        lists = tuple(store.records for store in stores)
+        if len(lists) == 1:
+            return lists[0]
+        cached, merged = self._merged
+        if len(cached) != len(lists) or any(a is not b for a, b in zip(cached, lists)):
+            merged = list(heapq.merge(*lists, key=lambda r: -r.epoch))
+            self._merged = (lists, merged)
+        return merged
+
+    def _log_dirs(self) -> dict[str, str]:
+        """Log-Verzeichnis (_unit_of) → Ordner: jede Anlage bzw. jeder Log-Ordner ohne Anlagen."""
+        dirs = {}
+        for store in self.stores.values():
+            if store.plants_mode:
+                dirs.update({plant: store.dir_of(plant) for plant in store.plants})
+            else:
+                dirs[store.prefix] = store.log_dir
+        return dirs
+
+    def _reload_retention(self) -> bool:
+        import scan_logger
+        retention = {unit: scan_logger.read_image_retention_days(log_dir) for unit, log_dir in self._log_dirs().items()}
+        changed = retention != self.retention
+        self.retention = retention
+        return changed
+
+    def set_retention(self, log_dir: str, days: int) -> tuple[int, int]:
+        """Speichert die Aufbewahrungsdauer der Bilder und löscht sofort ältere Bilder → (Tage, gelöschte Bilder)."""
+        import scan_logger
+        unit = next((unit for unit, unit_dir in self._log_dirs().items() if _same_path(unit_dir, log_dir)), None)
+        if unit is None:
+            raise RuntimeError("Der Log-Ordner wurde inzwischen entfernt, bitte erneut auswählen.")
+        scan_logger.write_image_retention_days(log_dir, days)
+        self.retention[unit] = days
+        self._params = None  # nächster refresh() liefert eine neue Ansicht (Bilder im Speicher)
+        return days, scan_logger.purge_old_images(log_dir, days)
+
+    def _reload_assignments(self) -> bool:
+        """Zuordnungen neu lesen, wenn eine Datei geändert wurde (auch von anderen Rechnern) → True bei Änderung."""
+        files = {}
+        for log_dir in self._log_dirs().values():
+            path = os.path.join(log_dir, ASSIGNMENTS_FILE)
+            old = self._assignment_files.get(path)
+            try:
+                stat = os.stat(path)
+                signature = (stat.st_mtime_ns, stat.st_size)
+            except FileNotFoundError:
+                signature = None
+            except OSError:  # Netzlaufwerk kurz weg: letzter Stand gilt
+                if old is not None:
+                    files[path] = old
+                continue
+            if old is not None and old[0] == signature:
+                files[path] = old
+                continue
+            try:
+                files[path] = (signature, _read_assignments(path) if signature else {})
+            except (OSError, ValueError):  # wird gerade ersetzt oder ist beschädigt: letzter Stand gilt
+                if old is not None:
+                    files[path] = old
+        if files == self._assignment_files:
+            return False
+        self._assignment_files = files
+        return self._merge_assignments()
+
+    def _merge_assignments(self) -> bool:
+        """Zuordnungen aller Anlagen zusammenführen (Scan-IDs enthalten die Anlage) → True bei Änderung."""
+        merged = {}
+        for _signature, assignments in self._assignment_files.values():
+            merged.update(assignments)
+        changed = merged != self._assignments
+        self._assignments = merged
+        return changed
+
+    def assign(self, records: list[ScanRecord], code: str | None) -> tuple[int, str | None]:
+        """Ordnet Fehlschläge einer Horde zu (None = Zuordnung entfernen) → (Anzahl, Horde); jede Anlage hat ihre
+        eigene Zuordnungsdatei."""
+        by_path: dict[str, list[str]] = {}
+        for record in records:
+            by_path.setdefault(os.path.join(_record_log_dir(record), ASSIGNMENTS_FILE), []).append(record.scan_id)
+        for path, scan_ids in by_path.items():
+            assignments = _read_assignments(path)  # neuester Stand: ein anderer Rechner kann zugeordnet haben
+            for scan_id in scan_ids:
+                if code:
+                    assignments[scan_id] = code
+                else:
+                    assignments.pop(scan_id, None)
+            _write_json_atomic(path, assignments)
+            self._assignment_files[path] = (None, assignments)  # nächster refresh() liest die Datei neu
+        self._merge_assignments()
+        self._params = None  # nächster refresh() liefert eine neue Ansicht
+        return len(records), code
 
     def delete(self, records: list[ScanRecord]) -> tuple[int, int]:
-        return self.store.delete(records)
+        removed = images = 0
+        for store in self.stores.values():
+            mine = [r for r in records if r.source.startswith(store.prefix)]
+            if mine:
+                counts = store.delete(mine)
+                removed, images = removed + counts[0], images + counts[1]
+        return removed, images
 
     def export(self, records: list[ScanRecord], path: str) -> tuple[int, str]:
-        store = self.store
-        full = store.load_full_many(records)
+        by_root = {store.log_dir: store for store in self.stores.values()}
+
+        def label(source: str) -> str:
+            store = by_root.get(_root_of(source))
+            return store.label(source) if store is not None else source
+
+        full = LogStore.load_full_many(records)
         if path.lower().endswith(".json"):
             data = [full[(r.path, r.offset)] for r in records if (r.path, r.offset) in full]
             with open(path, "w", encoding="utf-8") as f:
@@ -584,7 +1373,7 @@ class LogService:
                 data = full.get((r.path, r.offset)) or {}
                 meta = data.get("meta") or {}
                 writer.writerow([
-                    r.scan_id, data.get("ts", ""), store.label(r.source), r.code, "JA" if r.success else "NEIN",
+                    r.scan_id, data.get("ts", ""), label(r.source), r.code, "JA" if r.success else "NEIN",
                     r.method, f"{r.confidence * 100:.1f}%", r.grade, ", ".join(r.flags), r.total_ms,
                     (data.get("dmtx") or {}).get("text") or "", (data.get("ocr") or {}).get("text") or "",
                     (data.get("detection") or {}).get("yolo_conf", ""), meta.get("camera_model", ""),
@@ -597,6 +1386,324 @@ class LogService:
 # --------------------------------------------------------------------------- #
 #  Oberfläche                                                                  #
 # --------------------------------------------------------------------------- #
+class HordeTable(ctk.CTkFrame):
+    """
+    Scans je Horde als Tabelle mit Balken: Fehler links der Mittellinie, gelesene Scans (verifiziert, unbestätigt)
+    rechts davon, alle Zeilen im selben Maßstab nach der größten Horde. Gezeichnet werden nur die sichtbaren Zeilen,
+    damit auch Tausende Horden sofort erscheinen.
+    """
+
+    COLUMNS = (("code", "Horden-ID"), ("scans", "Scans"), ("verified", "Verifiziert"), ("unverified", "Unbestätigt"),
+               ("failed", "Fehler"))
+    COLORS = {"failed": DANGER, "verified": SUCCESS, "unverified": WARN}
+    LEFT_TITLE, RIGHT_TITLE = "◀ Fehler", "Gelesen ▶"
+
+    def __init__(self, master, on_click):
+        super().__init__(master, fg_color=BG_CARD, border_width=1, border_color=BORDER, corner_radius=8)
+        self._on_click = on_click  # (Horde, Kategorie des angeklickten Balkens oder None)
+        self._font = tkfont.Font(family="Segoe UI", size=10)
+        self._bold = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        self._bar_font = tkfont.Font(family="Segoe UI", size=9, weight="bold")
+        self._row_h = self._font.metrics("linespace") + 12  # wie die Zeilen im Log-Explorer
+        self._pad = round(8 * ctk.ScalingTracker.get_widget_scaling(self))
+        self._marker = round(self._bold.metrics("ascent") * 0.55)  # Farbfeld vor den Überschriften = Legende
+        # Zahlenspalten so schmal wie ihre Überschrift (mit Sortierpfeil), der Rest der Breite gehört den Balken
+        self._widths = []
+        for key, title in self.COLUMNS:
+            width = self._bold.measure(f"{title} ▼") + 2 * self._pad
+            if key in self.COLORS:
+                width += self._marker + round(self._marker * 0.7)
+            self._widths.append(max(width, self._font.measure("000.000") + 2 * self._pad))
+        self._rows: list[HordeStats] = []
+        self._max_failed = self._max_read = 0
+        self._sort_key, self._sort_desc = "code", False
+        self._top = 0  # Bildlauf in Pixeln
+        self._scroll_range = None  # zuletzt an die Bildlaufleiste gemeldeter Ausschnitt
+        self._hover = -1
+        self._hover_column: str | None = None
+        self._empty_text = ""
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.header = tk.Canvas(self, height=self._row_h + 2, bg=BG_SIDE, highlightthickness=0, bd=0)
+        self.header.grid(row=0, column=0, sticky="ew", padx=(6, 0), pady=(6, 0))
+        self.body = tk.Canvas(self, bg=BG_CARD, highlightthickness=0, bd=0)
+        self.body.grid(row=1, column=0, sticky="nsew", padx=(6, 0), pady=(0, 6))
+        self.scrollbar = ctk.CTkScrollbar(self, command=self._yview)
+        self.scrollbar.grid(row=0, column=1, rowspan=2, sticky="ns", padx=(0, 4), pady=6)
+        self.header.bind("<Configure>", lambda _e: self._draw_header())
+        self.header.bind("<Motion>", lambda e: self._set_header_hover(self._column_at(e.x)))
+        self.header.bind("<Leave>", lambda _e: self._set_header_hover(None))
+        self.header.bind("<Button-1>", self._on_header_click)
+        self.body.bind("<Configure>", lambda _e: self._draw_rows())
+        self.body.bind("<MouseWheel>", self._on_wheel)
+        self.body.bind("<Motion>", lambda e: self._set_hover(self._row_at(e.y)))
+        self.body.bind("<Leave>", lambda _e: self._set_hover(-1))
+        self.body.bind("<Button-1>", self._on_body_click)
+
+    def set_rows(self, rows: list[HordeStats], empty_text: str, to_top: bool = False):
+        self._rows = self._sorted(rows)
+        self._max_failed = max((h.failed for h in rows), default=0)
+        self._max_read = max((h.verified + h.unverified for h in rows), default=0)
+        self._empty_text = empty_text
+        if to_top:
+            self._top = 0
+        self._draw_header()
+        self._draw_rows()
+
+    def _sorted(self, rows: list[HordeStats]) -> list[HordeStats]:
+        """Nach der gewählten Spalte, gleiche Werte nach Horden-ID (die Sortierung ist stabil)."""
+        by_code = self._sort_key == "code"
+        rows = sorted(rows, key=lambda h: _natural_key(h.code), reverse=by_code and self._sort_desc)
+        if not by_code:
+            rows.sort(key=lambda h: getattr(h, self._sort_key), reverse=self._sort_desc)
+        return rows
+
+    def _layout(self, width: int) -> tuple[list[int], float, float]:
+        """
+        → (Spaltenanfänge, x der Mittellinie, Pixel pro Scan). Fehler und gelesene Scans haben denselben Maßstab;
+        an beiden Enden bleibt Platz für die Zahl neben einem Balken, in den sie nicht hineinpasst.
+        """
+        starts, x = [], 0
+        for column_width in self._widths:
+            starts.append(x)
+            x += column_width
+        left, right = x + 2 * self._pad, width - 2 * self._pad
+        failed, read = self._max_failed, self._max_read
+        room_left = (max(self._bar_font.measure(_fmt_int(failed)), self._bold.measure(self.LEFT_TITLE)) + self._pad
+                     if failed else 0)
+        room_right = self._bar_font.measure(_fmt_int(read)) + self._pad if read else 0
+        span = right - left - room_left - room_right
+        scale = span / (failed + read) if failed + read and span > 0 else 0.0
+        return starts, left + room_left + failed * scale, scale
+
+    @staticmethod
+    def _segments(horde: HordeStats, center: float, scale: float) -> list[tuple[float, float, str, int]]:
+        """Balkenstücke (x0, x1, Kategorie, Anzahl): Fehler links der Mitte, gelesene Scans rechts davon."""
+        segments = []
+        if horde.failed:
+            segments.append((center - max(3.0, horde.failed * scale), center, "failed", horde.failed))
+        x = center
+        for key, value in (("verified", horde.verified), ("unverified", horde.unverified)):
+            if value:
+                width = max(3.0, value * scale)
+                segments.append((x, x + width, key, value))
+                x += width
+        return segments
+
+    def _draw_rows(self):
+        canvas = self.body
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        rows, row_h = self._rows, self._row_h
+        total = len(rows) * row_h
+        self._top = max(0, min(self._top, total - height))
+        scroll_range = (self._top / total, min(1.0, (self._top + height) / total)) if total else (0.0, 1.0)
+        if scroll_range != self._scroll_range:  # CTkScrollbar.set() zeichnet neu und wartet auf das ganze Fenster
+            self._scroll_range = scroll_range
+            self.scrollbar.set(*scroll_range)
+        if not rows:
+            canvas.create_text(width / 2, height * 0.4, text=self._empty_text, fill=TXT_LIGHT, font=self._font)
+            return
+        starts, center, scale = self._layout(width)
+        first, last = self._top // row_h, min(len(rows), (self._top + height) // row_h + 1)
+        if first <= self._hover < last:
+            y = self._hover * row_h - self._top
+            canvas.create_rectangle(0, y, width, y + row_h, fill=HOVER_ROW, width=0)
+        canvas.create_line(center, 0, center, min(height, total - self._top), fill=BORDER)
+        bar_h = round(row_h * 0.62)
+        for index in range(first, last):
+            horde = rows[index]
+            mid = index * row_h - self._top + row_h / 2
+            for (key, _title), column_width, x in zip(self.COLUMNS, self._widths, starts):
+                value = getattr(horde, key)
+                if key == "code":
+                    canvas.create_text(x + self._pad, mid, text=value, anchor="w", font=self._font, fill=TXT_DARK)
+                else:
+                    canvas.create_text(x + column_width - self._pad, mid, text=_fmt_int(value), anchor="e",
+                                       font=self._font, fill=TXT_DARK if value else TXT_LIGHT)
+            segments = self._segments(horde, center, scale)
+            for number, (x0, x1, key, value) in enumerate(segments):
+                color = self.COLORS[key]
+                # 1 px Abstand zur Mittellinie und zwischen den Balkenstücken
+                canvas.create_rectangle(x0 if key == "failed" else x0 + 1, mid - bar_h / 2,
+                                        x1 - 1 if key == "failed" else x1, mid + bar_h / 2, fill=color, width=0)
+                text = _fmt_int(value)
+                if x1 - x0 >= self._bar_font.measure(text) + 8:
+                    canvas.create_text((x0 + x1) / 2, mid, text=text, fill="white", font=self._bar_font)
+                elif key == "failed":
+                    canvas.create_text(x0 - 4, mid, text=text, anchor="e", fill=color, font=self._bar_font)
+                elif number == len(segments) - 1:
+                    canvas.create_text(x1 + 4, mid, text=text, anchor="w", fill=color, font=self._bar_font)
+
+    def _draw_header(self):
+        canvas = self.header
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        mid = height / 2
+        starts, center, _scale = self._layout(width)
+        marker = self._marker
+        for (key, title), column_width, x in zip(self.COLUMNS, self._widths, starts):
+            if key == self._hover_column:
+                canvas.create_rectangle(x, 0, x + column_width, height, fill=BORDER, width=0)
+            if key == self._sort_key:
+                title += " ▼" if self._sort_desc else " ▲"
+            if key == "code":
+                canvas.create_text(x + self._pad, mid, text=title, anchor="w", font=self._bold, fill=TXT_MID)
+                continue
+            right = x + column_width - self._pad
+            canvas.create_text(right, mid, text=title, anchor="e", font=self._bold, fill=TXT_MID)
+            if key in self.COLORS:
+                x1 = right - self._bold.measure(title) - round(marker * 0.7)
+                canvas.create_rectangle(x1 - marker, mid - marker / 2, x1, mid + marker / 2, fill=self.COLORS[key],
+                                        width=0)
+        if self._max_failed:
+            canvas.create_text(center - self._pad, mid, text=self.LEFT_TITLE, anchor="e", font=self._bold, fill=TXT_MID)
+        if self._max_read and center + self._pad + self._bold.measure(self.RIGHT_TITLE) <= width:
+            canvas.create_text(center + self._pad, mid, text=self.RIGHT_TITLE, anchor="w", font=self._bold,
+                               fill=TXT_MID)
+
+    def _column_at(self, x: int) -> str | None:
+        starts, _center, _scale = self._layout(self.header.winfo_width())
+        return next((key for (key, _title), width, start in zip(self.COLUMNS, self._widths, starts)
+                     if start <= x < start + width), None)
+
+    def _set_header_hover(self, key: str | None):
+        if key != self._hover_column:
+            self._hover_column = key
+            self.header.configure(cursor="hand2" if key else "")
+            self._draw_header()
+
+    def _on_header_click(self, event):
+        key = self._column_at(event.x)
+        if key is None:
+            return
+        if key == self._sort_key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key, self._sort_desc = key, key != "code"
+        self._rows = self._sorted(self._rows)
+        self._top = 0
+        self._draw_header()
+        self._draw_rows()
+
+    def _row_at(self, y: int) -> int:
+        index = (self._top + y) // self._row_h
+        return index if y >= 0 and index < len(self._rows) else -1
+
+    def _set_hover(self, index: int):
+        if index != self._hover:
+            self._hover = index
+            self.body.configure(cursor="hand2" if index >= 0 else "")
+            self._draw_rows()
+
+    def _on_body_click(self, event):
+        index = self._row_at(event.y)
+        if index < 0:
+            return
+        horde = self._rows[index]
+        _starts, center, scale = self._layout(self.body.winfo_width())
+        category = next((key for x0, x1, key, _value in self._segments(horde, center, scale) if x0 <= event.x <= x1),
+                        None)
+        self._on_click(horde.code, category)
+
+    def _on_wheel(self, event):
+        self._scroll_to(self._top - event.delta / 120 * 3 * self._row_h)
+        self._set_hover(self._row_at(event.y))
+
+    def _yview(self, action: str, value, unit: str | None = None):
+        """Befehl der Bildlaufleiste: ('moveto', Anteil) oder ('scroll', Anzahl, 'units'/'pages')."""
+        if action == "moveto":
+            self._scroll_to(float(value) * len(self._rows) * self._row_h)
+        else:
+            step = self.body.winfo_height() if unit == "pages" else self._row_h
+            self._scroll_to(self._top + int(value) * step)
+
+    def _scroll_to(self, top: float):
+        top = max(0, min(int(top), len(self._rows) * self._row_h - self.body.winfo_height()))
+        if top != self._top:
+            self._top = top
+            self._draw_rows()
+
+
+class HordeDialog(ctk.CTkToplevel):
+    """
+    Fragt die Horde für Fehlschläge ab; die Horden-ID wird vom Etikett im Bild des Scans abgelesen.
+    → result: Horden-ID, "" (Zuordnung entfernen) oder None (abgebrochen).
+    """
+
+    def __init__(self, master, text: str, initial: str, can_remove: bool, image: Image.Image | None,
+                 image_path: str | None):
+        super().__init__(master, fg_color=BG_CARD)
+        self.title("Horde zuordnen")
+        self.resizable(False, False)
+        self.transient(master)
+        self.result: str | None = None
+        bold = ctk.CTkFont(size=12, weight="bold")
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=22, pady=(18, 14))
+        ctk.CTkLabel(body, text=text, anchor="w", justify="left", font=ctk.CTkFont(size=12),
+                     text_color=TXT_DARK).pack(fill="x")
+        if image is not None:
+            scaling = ctk.ScalingTracker.get_widget_scaling(master)
+            self._image = ctk.CTkImage(light_image=image, dark_image=image,
+                                       size=(round(image.width / scaling), round(image.height / scaling)))
+            picture = ctk.CTkLabel(body, text="", image=self._image, cursor="hand2")
+            picture.pack(anchor="w", pady=(10, 0))
+            picture.bind("<Button-1>", lambda _e: os.path.isfile(image_path) and os.startfile(image_path))
+            hint = "Horden-ID vom Etikett im Bild ablesen. Klick aufs Bild öffnet es in voller Größe."
+        else:
+            hint = "Zu diesem Scan wurde kein Bild gefunden."
+        ctk.CTkLabel(body, text="Horden-ID:", anchor="w", font=bold, text_color=TXT_MID).pack(fill="x", pady=(12, 2))
+        self.entry = ctk.CTkEntry(body, width=170, height=38, font=ctk.CTkFont(size=18, weight="bold"))
+        self.entry.insert(0, initial)
+        self.entry.pack(anchor="w")
+        self.hint = ctk.CTkLabel(body, text=hint, anchor="w", justify="left", wraplength=420,
+                                 font=ctk.CTkFont(size=11), text_color=TXT_MID)
+        self.hint.pack(fill="x", pady=(6, 0))
+
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(fill="x", padx=22, pady=(0, 18))
+        ctk.CTkButton(buttons, text="Zuordnen", width=110, fg_color=ACCENT, hover_color="#1D4ED8", font=bold,
+                      command=self._submit).pack(side="right")
+        ctk.CTkButton(buttons, text="Abbrechen", width=100, fg_color=BG_SIDE, text_color=TXT_DARK, hover_color=BORDER,
+                      border_width=1, border_color=BORDER, font=bold, command=self.destroy).pack(side="right",
+                                                                                                 padx=(0, 8))
+        if can_remove:
+            ctk.CTkButton(buttons, text="Zuordnung entfernen", width=150, fg_color="transparent", text_color=DANGER,
+                          hover_color=BORDER, font=bold, command=lambda: self._close("")).pack(side="left")
+        self.bind("<Return>", lambda _e: self._submit())
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self.update_idletasks()
+        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.lift()
+        self.grab_set()
+        self.after(150, self._focus_entry)  # sofort gesetzt geht der Fokus beim CTkToplevel wieder verloren
+
+    def _focus_entry(self):
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+
+    def _submit(self):
+        code = self.entry.get().strip().upper()
+        if not code:
+            self.hint.configure(text="Bitte eine Horden-ID eingeben.", text_color=DANGER)
+            return
+        if not HORDE_PATTERN.match(code) and not messagebox.askyesno(
+                "Horde zuordnen", f"„{code}“ hat nicht das Format einer Horden-ID (z. B. W039).\n\nTrotzdem zuordnen?",
+                parent=self):
+            return
+        self._close(code)
+
+    def _close(self, result: str):
+        self.result = result
+        self.destroy()
+
+
 class LogAnalyzerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -612,12 +1719,19 @@ class LogAnalyzerApp(ctk.CTk):
         threading.Thread(target=self._worker_loop, daemon=True).start()
 
         self._view: View | None = None
+        # geladene Log-Ordner in der gewählten Reihenfolge; None = Log-Verzeichnis der Anlage aus config.json
+        self._log_dirs: list[str | None] = _saved_log_dirs()
+        self._dir_rows_shown: list | None = None
         self._source = ALL_SOURCES
         self._range = "Alle"
         self._live = True
         self._refresh_pending = False
         self._refresh_again = False
         self._source_rows: dict[str, tuple] = {}
+        self._row_parents_map: dict[str, tuple] = {}  # Zeile der Seitenleiste → Zeilen darüber
+        self._row_children: set[str] = set()          # Zeilen mit Zeilen darunter (bekommen einen Pfeil)
+        self._expanded: set[str] = set()   # Anlagen, deren Kameras in der Seitenleiste aufgeklappt sind
+        self._collapsed: set[str] = set()  # Log- und Anlagen-Ordner, deren Inhalt zugeklappt ist (sonst offen)
 
         # Log-Explorer
         self._filtered: list[ScanRecord] = []
@@ -638,14 +1752,25 @@ class LogAnalyzerApp(ctk.CTk):
         self._chart_actions: dict = {}
         self._hover_artist = None
 
+        # Tray Statistics
+        self._trays_dirty = True
+        self._detail_hidden = False  # Scan-Details für den Reiter Tray Statistics ausgeblendet
+
         # Detailansicht
         self._detail_key: str | None = None
+        self._detail_record: ScanRecord | None = None
+        self._detail_scan_id = ""
         self._detail_request = 0
+        self._detail_loaded = False
         self._detail_image = None
         self._detail_image_path: str | None = None
+        self._open_image_key: str | None = None  # Doppelklick: Bild öffnen, sobald die Details geladen sind
+        self._copy_reset_job = None
+        self._retention_saving = False  # Aufbewahrungsdauer wird gerade gespeichert, alte Bilder gelöscht
 
         self._setup_table_style()
         self._build_ui()
+        self._update_dir_list()
 
         self._request_refresh()
         self.after(50, self._drain_results)
@@ -663,6 +1788,10 @@ class LogAnalyzerApp(ctk.CTk):
                     result = self._service.refresh(payload, lambda p: self._results.put(("progress", p)))
                 elif kind == "delete":
                     result = self._service.delete(payload)
+                elif kind == "assign":
+                    result = self._service.assign(*payload)
+                elif kind == "retention":
+                    result = self._service.set_retention(*payload)
                 else:
                     result = self._service.export(*payload)
                 self._results.put((kind, result))
@@ -681,12 +1810,15 @@ class LogAnalyzerApp(ctk.CTk):
             pass
         self.after(50, self._drain_results)
 
+    def _refresh_params(self) -> tuple:
+        return tuple(self._log_dirs), self._source, self._range
+
     def _request_refresh(self):
         if self._refresh_pending:
             self._refresh_again = True
             return
         self._refresh_pending = True
-        self._tasks.put(("refresh", (self._source, self._range)))
+        self._tasks.put(("refresh", self._refresh_params()))
 
     def _poll(self):
         if self._live:
@@ -699,20 +1831,28 @@ class LogAnalyzerApp(ctk.CTk):
             self.kpi_last.configure(text=_fmt_ago(time.time() - last.epoch))
         self.after(1000, self._tick)
 
-    def _on_progress(self, fraction: float):
+    def _on_progress(self, progress: float | str):
         if self._view is None:
-            self.loading_label.configure(text=f"Lade Logs ...  {fraction * 100:.0f} %")
+            text = progress if isinstance(progress, str) else f"Lade Logs ...  {progress * 100:.0f} %"
+            self.loading_label.configure(text=text)
+        elif isinstance(progress, str):  # Suche in einem weiteren Log-Ordner
+            self.status_label.configure(text=progress, text_color=TXT_MID)
 
     def _on_refresh(self, result: tuple):
         self._refresh_pending = False
-        view, disk = result
+        view, disk, loading = result
         if disk is not None:
-            used, free = disk
-            color = DANGER if used > 70 else (WARN if used > 50 else TXT_MID)
-            self.disk_label.configure(text=f"Laufwerk: {_fmt_pct(used)} belegt\n({free:.1f} GB frei)", text_color=color)
-        if view is not None and view.params == (self._source, self._range):
+            color = DANGER if any(used > 70 for _d, used, _f in disk) else (
+                WARN if any(used > 50 for _d, used, _f in disk) else TXT_MID)
+            if len(disk) == 1:
+                text = f"Laufwerk: {_fmt_pct(disk[0][1])} belegt\n({disk[0][2]:.1f} GB frei)"
+            else:
+                text = "\n".join(f"{drive}  {_fmt_pct(used)} belegt ({free:.1f} GB frei)"
+                                 for drive, used, free in disk) or "Laufwerk: —"
+            self.disk_label.configure(text=text, text_color=color)
+        if view is not None and view.params == self._refresh_params():
             self._apply_view(view)
-        if self._refresh_again:
+        if self._refresh_again or loading:  # loading: Logs weiterer Anlagen gleich weiterlesen, auch ohne Live-Update
             self._refresh_again = False
             self._request_refresh()
 
@@ -723,22 +1863,50 @@ class LogAnalyzerApp(ctk.CTk):
             self.status_label.configure(text=f"Fehler beim Laden:\n{error}", text_color=DANGER)
             self.loading_label.configure(text=f"Logs konnten nicht geladen werden:\n{error}")
         else:
-            action = "Löschen" if kind == "delete" else "Export"
+            action = {"delete": "Löschen", "assign": "Zuordnen", "retention": "Aufbewahrungsdauer ändern"}.get(
+                kind, "Export")
+            if kind == "retention":
+                self._retention_saving = False
+                self._update_retention_menu()
             messagebox.showerror(action, f"{action} fehlgeschlagen:\n{error}")
 
     def _apply_view(self, view: View):
         self._view = view
-        self.loading_label.place_forget()
-        if self._source != ALL_SOURCES and self._source not in view.sources:
-            self._source = ALL_SOURCES  # Kameraordner existiert nicht mehr
+        if self._source not in {key for key, _parents in view.rows}:
+            self._source = ALL_SOURCES  # Kamera, Anlage oder Log-Ordner gibt es nicht mehr
             self._request_refresh()
+        loaded = tuple(f"{root.path}|" for root in view.roots if root.path)
+        if self._detail_record is not None and not self._detail_record.source.startswith(loaded):
+            self._close_details()  # sein Log-Ordner wurde entfernt
         self._update_sources(view)
         self._update_kpis()
+        self._update_retention_menu()
+        self._update_dir_list()
+        errors = [root for root in view.roots if root.error]
+        if not view.roots:
+            self.loading_label.configure(text="Kein Log-Ordner geladen.\nBitte links „Log-Ordner auswählen“.")
+            self.loading_label.place(relx=0.5, rely=0.5, anchor="center")
+        elif len(errors) == len(view.roots):
+            self.loading_label.configure(text="Logs konnten nicht geladen werden:\n" +
+                                              "\n".join(root.error for root in errors))
+            self.loading_label.place(relx=0.5, rely=0.5, anchor="center")
+        else:
+            self.loading_label.place_forget()
+        if errors:
+            status, color = "\n".join(root.error for root in errors), DANGER
+        elif view.pending:
+            others = " weiterer Anlagen" if _plant_of(view.params[1]) else ""
+            status, color = f"Lade Logs{others} ... {view.loaded * 100:.0f} %", TXT_MID
+        elif view.sources:
+            status, color = f"{_fmt_int(view.total_loaded)} Datensätze geladen", TXT_MID
+        elif not view.roots:
+            status, color = "Kein Log-Ordner geladen", WARN
+        else:
+            status, color = f"Keine Scan-Logs in {'diesen Ordnern' if len(view.roots) > 1 else 'diesem Ordner'}", WARN
         self.status_label.configure(
-            text=f"{_fmt_int(view.total_loaded)} Datensätze geladen\n"
-                 f"Aktualisiert {datetime.now():%H:%M:%S} ({view.load_s:.2f} s)",
-            text_color=TXT_MID)
-        self._table_dirty = self._charts_dirty = True
+            text=f"{status}\nAktualisiert {datetime.now():%H:%M:%S} ({view.load_s:.2f} s)", text_color=color)
+        self._table_dirty = self._charts_dirty = self._trays_dirty = True
+        self._update_detail_horde()
         self._update_visible_tab()
 
     # ------------------------------------------------------------------ #
@@ -792,8 +1960,10 @@ class LogAnalyzerApp(ctk.CTk):
         self.tabview.grid(row=0, column=1, padx=16, pady=16, sticky="nsew")
         self.tab_dashboard = self.tabview.add("Dashboard")
         self.tab_explorer = self.tabview.add("Log-Explorer")
+        self.tab_trays = self.tabview.add(TRAY_TAB)
         self._build_dashboard()
         self._build_explorer()
+        self._build_trays()
 
         self.loading_label = ctk.CTkLabel(self.tabview, text="Lade Logs ...", fg_color=BG_CARD,
                                           font=ctk.CTkFont(size=15, weight="bold"), text_color=TXT_MID)
@@ -836,8 +2006,9 @@ class LogAnalyzerApp(ctk.CTk):
         self.range_selector.set(self._range)
         self.range_selector.grid(row=3, column=0, padx=16, pady=(2, 12), sticky="ew")
 
-        ctk.CTkLabel(self.sidebar, text="Kamera / Log-Quelle:", font=ctk.CTkFont(weight="bold", size=13),
-                     text_color=TXT_DARK).grid(row=4, column=0, padx=20, pady=(0, 2), sticky="w")
+        self.sources_title = ctk.CTkLabel(self.sidebar, text="Kamera / Log-Quelle:",
+                                          font=ctk.CTkFont(weight="bold", size=13), text_color=TXT_DARK)
+        self.sources_title.grid(row=4, column=0, padx=20, pady=(0, 2), sticky="w")
         self.sources_frame = ctk.CTkScrollableFrame(self.sidebar, fg_color="transparent", label_text="Verfügbare Kameras")
         self.sources_frame.grid(row=5, column=0, padx=12, pady=(4, 10), sticky="nsew")
 
@@ -850,19 +2021,33 @@ class LogAnalyzerApp(ctk.CTk):
         ctk.CTkButton(live_row, text="⟳", width=30, height=28, fg_color=TXT_MID, hover_color="#64748B",
                       command=self._request_refresh).pack(side="right")
 
-        ctk.CTkButton(
-            self.sidebar, text="📂  Log-Ordner öffnen", height=30, fg_color="transparent",
-            border_width=1, border_color=BORDER, text_color=TXT_DARK, hover_color=BORDER, command=self._open_log_dir
-        ).grid(row=7, column=0, padx=20, pady=(6, 4), sticky="ew")
+        self.dir_button = ctk.CTkButton(
+            self.sidebar, text="📂  Log-Ordner auswählen", height=30, fg_color="transparent",
+            border_width=1, border_color=BORDER, text_color=TXT_DARK, hover_color=BORDER, command=self._add_log_dir
+        )
+        self.dir_button.grid(row=7, column=0, padx=20, pady=(6, 2), sticky="ew")
+        self.dirs_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")  # geladene Log-Ordner, je mit „−“
+        self.dirs_frame.grid(row=8, column=0, padx=(20, 14), pady=(0, 2), sticky="ew")
+        self.dirs_frame.grid_columnconfigure(0, weight=1)
+
+        retention_row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        retention_row.grid(row=9, column=0, padx=20, pady=(6, 2), sticky="ew")
+        ctk.CTkLabel(retention_row, text="Bilder löschen nach:", font=ctk.CTkFont(size=12, weight="bold"),
+                     text_color=TXT_DARK).pack(side="left")
+        self.retention_menu = ctk.CTkOptionMenu(
+            retention_row, values=[_fmt_days(days) for days in IMAGE_RETENTION_CHOICES], width=100, height=28,
+            dynamic_resizing=False, command=self._on_retention_selected, state="disabled")
+        self.retention_menu.set(_fmt_days(DEFAULT_IMAGE_RETENTION_DAYS))
+        self.retention_menu.pack(side="right")
 
         self.status_label = ctk.CTkLabel(self.sidebar, text="Lade Logs ...", font=ctk.CTkFont(size=11),
-                                         text_color=TXT_MID, justify="left")
-        self.status_label.grid(row=8, column=0, padx=20, pady=(4, 0), sticky="w")
+                                         text_color=TXT_MID, justify="left", wraplength=270)
+        self.status_label.grid(row=10, column=0, padx=20, pady=(4, 0), sticky="w")
         self.disk_label = ctk.CTkLabel(self.sidebar, text="Laufwerk: Prüfe...", font=ctk.CTkFont(size=11),
                                        text_color=TXT_MID, justify="left")
-        self.disk_label.grid(row=9, column=0, padx=20, pady=(2, 4), sticky="w")
+        self.disk_label.grid(row=11, column=0, padx=20, pady=(2, 4), sticky="w")
         ctk.CTkLabel(self.sidebar, text="© 2026 Alexandros Kremidas", font=ctk.CTkFont(size=10),
-                     text_color=TXT_LIGHT, height=14).grid(row=10, column=0, padx=20, pady=(0, 10), sticky="w")
+                     text_color=TXT_LIGHT, height=14).grid(row=12, column=0, padx=20, pady=(0, 10), sticky="w")
 
     def _build_dashboard(self):
         tab = self.tab_dashboard
@@ -900,15 +2085,18 @@ class LogAnalyzerApp(ctk.CTk):
 
     def _kpi_card(self, column: int, title: str, color: str, plain_sub: bool = True):
         card = ctk.CTkFrame(self.tab_dashboard, fg_color=BG_SIDE, border_width=1, border_color=BORDER, corner_radius=8)
-        card.grid(row=0, column=column, padx=6, pady=(10, 12), sticky="ew")
-        ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=11, weight="bold"), text_color=TXT_MID).pack(pady=(10, 0))
+        card.grid(row=0, column=column, padx=6, pady=(10, 12), sticky="nsew")
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure((0, 4), weight=1)  # gleich hohe Karten, Inhalt mittig
+        ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=11, weight="bold"), text_color=TXT_MID).grid(
+            row=1, column=0, pady=(10, 0))
         value = ctk.CTkLabel(card, text="—", font=ctk.CTkFont(size=22, weight="bold"), text_color=color)
-        value.pack()
+        value.grid(row=2, column=0)
         if plain_sub:
             sub = ctk.CTkLabel(card, text="", font=ctk.CTkFont(size=10), text_color=TXT_MID)
         else:
             sub = ctk.CTkFrame(card, fg_color="transparent")
-        sub.pack(pady=(0, 10))
+        sub.grid(row=3, column=0, pady=(0, 10))
         self._bind_hover(card, BG_SIDE, HOVER_CARD)
         return value, sub
 
@@ -960,7 +2148,8 @@ class LogAnalyzerApp(ctk.CTk):
         self.filter_status = ctk.CTkOptionMenu(row2, values=list(STATUS_FILTERS), width=132,
                                                command=self._on_filters_changed, **menu_style)
         self.filter_status.pack(side="left", padx=4)
-        self.filter_slow = ctk.CTkCheckBox(row2, text="Langsam (>12 s)", command=self._on_filters_changed,
+        self.filter_slow = ctk.CTkCheckBox(row2, text=f"Langsam (>{SLOW_SCAN_MS / 1000:g} s)",
+                                           command=self._on_filters_changed,
                                            text_color=TXT_DARK, fg_color=ACCENT, hover_color=ACCENT)
         self.filter_slow.pack(side="left", padx=(10, 4))
         self.filter_images = ctk.CTkCheckBox(row2, text="Mit Bild", command=self._on_filters_changed,
@@ -988,6 +2177,7 @@ class LogAnalyzerApp(ctk.CTk):
         self.tree.tag_configure("fail", foreground=DANGER)
         self.tree.tag_configure("hover", background=HOVER_ROW)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.bind("<Double-Button-1>", self._on_tree_double_click)
         self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<Leave>", lambda _e: self._set_row_hover(""))
         self.tree.bind("<Control-a>", self._select_all)
@@ -1001,6 +2191,28 @@ class LogAnalyzerApp(ctk.CTk):
         self.count_label.pack(side="left")
         self.more_button = ctk.CTkButton(footer, text="", fg_color="transparent", text_color=ACCENT, hover_color=BORDER,
                                          font=ctk.CTkFont(size=12, weight="bold"), command=self._load_more)
+
+    def _build_trays(self):
+        tab = self.tab_trays
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+
+        toolbar = ctk.CTkFrame(tab, fg_color="transparent")
+        toolbar.grid(row=0, column=0, padx=10, pady=(8, 6), sticky="ew")
+        self.tray_search = ctk.CTkEntry(toolbar, width=220, placeholder_text="Horde suchen ...")
+        self.tray_search.pack(side="left")
+        self.tray_search.bind("<KeyRelease>", lambda _e: self._render_trays(to_top=True))
+        self.tray_summary = ctk.CTkLabel(toolbar, text="", font=ctk.CTkFont(size=12, weight="bold"), text_color=TXT_MID)
+        self.tray_summary.pack(side="left", padx=14)
+        self.tray_unassigned = ctk.CTkButton(toolbar, text="", fg_color="transparent", text_color=WARN,
+                                             hover_color=BORDER, font=ctk.CTkFont(size=12, weight="bold"),
+                                             command=self._show_unassigned)
+
+        self.tray_table = HordeTable(tab, self._on_tray_click)
+        self.tray_table.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="nsew")
+        ctk.CTkLabel(tab, text="Klick auf eine Horde oder einen Balken zeigt die passenden Scans im Log-Explorer.",
+                     font=ctk.CTkFont(size=11), text_color=TXT_LIGHT, anchor="w").grid(
+            row=2, column=0, padx=12, pady=(0, 6), sticky="ew")
 
     def _build_detail_panel(self):
         self.detail_panel = ctk.CTkFrame(self, width=380, corner_radius=12, fg_color=BG_CARD,
@@ -1026,17 +2238,34 @@ class LogAnalyzerApp(ctk.CTk):
         details = ctk.CTkScrollableFrame(self.detail_panel, fg_color="transparent")
         details.grid(row=2, column=0, padx=8, pady=(6, 12), sticky="nsew")
         self.detail_labels = {}
+        self._detail_rows = {}
         for key in DETAIL_FIELDS:
             row = ctk.CTkFrame(details, fg_color="transparent")
             row.pack(fill="x", pady=2)
             ctk.CTkLabel(row, text=f"{key}:", font=ctk.CTkFont(size=11, weight="bold"), text_color=TXT_MID,
-                         anchor="nw", width=110).pack(side="left", anchor="nw")
-            value = ctk.CTkLabel(row, text="—", font=ctk.CTkFont(size=11), text_color=TXT_DARK,
-                                 anchor="nw", justify="left", wraplength=210)
-            value.pack(side="left", fill="x", expand=True)
+                         anchor="nw", width=104).pack(side="left", anchor="nw")
+            value = ctk.CTkLabel(row, text="—", font=ctk.CTkFont(size=11), text_color=TXT_DARK, anchor="nw",
+                                 justify="left", wraplength=220)
+            if key == "Scan-ID":  # Klick auf die ID oder das Symbol daneben kopiert sie
+                value.configure(cursor="hand2")
+                value.bind("<Button-1>", self._copy_scan_id)
+                value.pack(side="left")
+                self.copy_button = ctk.CTkButton(row, text=COPY_ICON, width=24, height=22, fg_color="transparent",
+                                                 text_color=ACCENT, hover_color=BORDER, font=ctk.CTkFont(size=15),
+                                                 command=self._copy_scan_id)
+                self.copy_button.pack(side="left", padx=(4, 0), anchor="n")
+            elif key == "Horde":  # nur bei Fehlschlägen: manuell zugeordnete Horde
+                value.configure(font=ctk.CTkFont(size=11, weight="bold"))
+                value.pack(side="left")
+                self.assign_button = ctk.CTkButton(row, text="", width=24, height=22, fg_color="transparent",
+                                                   text_color=ACCENT, hover_color=BORDER,
+                                                   font=ctk.CTkFont(size=11, weight="bold"), command=self._assign_horde)
+                self.assign_button.pack(side="left", padx=(8, 0), anchor="n")
+            else:
+                value.pack(side="left", fill="x", expand=True)
             self.detail_labels[key] = value
-        ctk.CTkLabel(details, text="Tipp: Klick aufs Bild öffnet es in voller Größe.", font=ctk.CTkFont(size=10),
-                     text_color=TXT_LIGHT).pack(anchor="w", pady=(10, 0))
+            self._detail_rows[key] = row
+        self._detail_rows["Horde"].pack_forget()
 
     # ------------------------------------------------------------------ #
     #  Seitenleiste                                                        #
@@ -1063,50 +2292,284 @@ class LogAnalyzerApp(ctk.CTk):
         self._request_refresh()
 
     def _select_source(self, key: str):
+        """Klick auf eine Zeile: alles, ein Log-Ordner, die Anlagen eines Ordners, eine Anlage oder eine Kamera."""
         if key == self._source:
             return
         self._source = key
-        for source, (row, _name, _info) in self._source_rows.items():
-            row.configure(fg_color=BORDER if source == key else "transparent")
+        self._style_source_rows()
         self._request_refresh()
 
+    def _toggle_row(self, key: str):
+        """Nur der Pfeil klappt den Inhalt eines Ordners bzw. die Kameras einer Anlage ein oder aus; die Daten bleiben."""
+        if _is_plant_key(key):
+            self._expanded ^= {key}
+        else:
+            self._collapsed ^= {key}
+        self._layout_source_rows()
+        self._style_source_rows()
+
+    def _row_open(self, key: str) -> bool:
+        return key in self._expanded if _is_plant_key(key) else key not in self._collapsed
+
+    def _row_parents(self, key: str) -> tuple:
+        return self._row_parents_map.get(key, ())
+
+    @staticmethod
+    def _set_text(label, text: str):
+        if label.cget("text") != text:  # unveränderte Texte nicht neu zeichnen (viele Zeilen im Anlagen-Ordner)
+            label.configure(text=text)
+
     def _update_sources(self, view: View):
-        keys = [ALL_SOURCES, *view.sources]
+        keys = [key for key, _parents in view.rows]
+        self._row_parents_map = dict(view.rows)
+        self._row_children = {parents[-1] for _key, parents in view.rows if parents}
         if list(self._source_rows) != keys:
-            for row, _name, _info in self._source_rows.values():
+            for row, *_widgets in self._source_rows.values():
                 row.destroy()
             self._source_rows = {key: self._make_source_row(key) for key in keys}
-        for key, (row, name, info) in self._source_rows.items():
+            self._layout_source_rows()
+        if len(view.roots) > 1:
+            title = "Log-Ordner / Anlage / Kamera:"
+        elif not view.plants_mode:
+            title = "Kamera / Log-Quelle:"
+        else:
+            title = "Ordner / Anlage / Kamera:" if any(_is_group_key(key) for key in keys) else "Anlage / Kamera:"
+        if self.sources_title.cget("text") != title:
+            self.sources_title.configure(text=title)
+            self.sources_frame.configure(label_text="Anlagen" if view.plants_mode else "Verfügbare Kameras")
+        for key, (_row, name, info, _arrow) in self._source_rows.items():
             count, ok = view.source_stats.get(key, (0, 0))
-            icon = "★" if key == ALL_SOURCES else "📷"
-            name.configure(text=f"{icon}  {view.labels.get(key, key)}")
-            info.configure(text=f"{_fmt_int(count)} Scans" + (f"  ·  {_fmt_pct(ok / count * 100)} Erfolg" if count else ""))
-            row.configure(fg_color=BORDER if key == self._source else "transparent")
+            if key == ALL_SOURCES:
+                text = f"★  {view.labels[key]}"
+            elif _is_root_key(key):
+                text = f"📂  {_short_path(_root_of(key), 26)}"
+            elif _is_group_key(key):
+                text = f"📁  {_group_label(key.partition('|')[2][:-2])}"
+            elif _is_plant_key(key):
+                text = _plant_name(_plant_of(key))
+            else:
+                text = f"📷  {view.camera_labels.get(key) or view.labels.get(key, key)}"
+            detail = f"{_fmt_int(count)} Scans"
+            prefix = _selection_prefix(key)
+            if prefix and any(f"{plant}/".startswith(prefix) for plant in view.pending):
+                detail += "  ·  lädt …"
+            elif count:
+                detail += f"  ·  {_fmt_pct(ok / count * 100)} Erfolg"
+            self._set_text(name, text)
+            self._set_text(info, detail)
+        self._style_source_rows()
 
     def _make_source_row(self, key: str) -> tuple:
         row = ctk.CTkFrame(self.sources_frame, fg_color="transparent", corner_radius=6)
-        row.pack(fill="x", pady=2)
+        row.grid_columnconfigure(1, weight=1)
+        arrow = None
+        if _is_plant_key(key) or _is_group_key(key) or _is_root_key(key):
+            arrow = ctk.CTkButton(row, text="", width=22, height=20, corner_radius=4, fg_color="transparent",
+                                  text_color=TXT_DARK, hover_color=BORDER, font=ctk.CTkFont(size=14),
+                                  command=lambda k=key: self._toggle_row(k))
+            arrow.grid(row=0, column=0, padx=(4, 0), pady=(5, 0))
+        pad = (2, 10) if arrow else 10
         name = ctk.CTkLabel(row, text="", anchor="w", height=20, font=ctk.CTkFont(size=12, weight="bold"),
-                            text_color=ACCENT if key == ALL_SOURCES else TXT_DARK)
-        name.pack(fill="x", padx=10, pady=(5, 0))
+                            text_color=ACCENT if key == ALL_SOURCES or _is_root_key(key) else TXT_DARK)
+        name.grid(row=0, column=1, sticky="ew", padx=pad, pady=(5, 0))
         info = ctk.CTkLabel(row, text="", anchor="w", height=16, font=ctk.CTkFont(size=10), text_color=TXT_MID)
-        info.pack(fill="x", padx=10, pady=(0, 5))
+        info.grid(row=1, column=1, sticky="ew", padx=pad, pady=(0, 5))
         for widget in (row, name, info):
             widget.bind("<Button-1>", lambda _e, k=key: self._select_source(k))
-        self._bind_hover(row, "transparent", BG_MAIN, is_active=lambda k=key: k == self._source)
-        return row, name, info
+            widget.bind("<Double-Button-1>", lambda _e, k=key: self._open_source_dir(k))
+        self._bind_hover(row, "transparent", BG_MAIN, is_active=lambda k=key: self._source_row_active(k))
+        return row, name, info, arrow
 
-    def _open_log_dir(self):
-        if self._view is not None and os.path.isdir(self._view.log_dir):
-            os.startfile(self._view.log_dir)
+    def _layout_source_rows(self):
+        """Zeilen der Reihe nach anordnen, je Ebene eingerückt; darunterliegende nur, wenn alles darüber offen ist."""
+        for row, *_widgets in self._source_rows.values():
+            row.pack_forget()
+        for key, (row, *_widgets) in self._source_rows.items():
+            parents = self._row_parents(key)
+            if all(self._row_open(parent) for parent in parents):
+                row.pack(fill="x", pady=2, padx=(22 * len(parents), 0))
+
+    def _source_row_active(self, key: str) -> bool:
+        """Ausgewählte Zeile; ist die Auswahl eingeklappt, steht die Zeile darüber (Anlage, Ordner) für sie."""
+        if key == self._source:
+            return True
+        return key != ALL_SOURCES and not self._row_open(key) and key in self._row_parents(self._source)
+
+    def _style_source_rows(self):
+        for key, (row, _name, _info, arrow) in self._source_rows.items():
+            color = BORDER if self._source_row_active(key) else "transparent"
+            if row.cget("fg_color") != color:
+                row.configure(fg_color=color)
+            if arrow is not None:
+                text = ("▼" if self._row_open(key) else "▶") if key in self._row_children else ""  # ohne Inhalt kein Pfeil
+                state = "normal" if text else "disabled"
+                if arrow.cget("text") != text or arrow.cget("state") != state:
+                    arrow.configure(text=text, state=state)
+
+    def _open_source_dir(self, key: str):
+        """Doppelklick öffnet den Ordner im Explorer: Log-Ordner, Anlagen-Ordner, Anlage oder Kamera."""
+        view = self._view
+        if view is None:
+            return
+        root, plant = _root_of(key), _plant_of(key)
+        if key == ALL_SOURCES:
+            paths = [r.path for r in view.roots if r.path]
+            path = paths[0] if len(paths) == 1 else ""
+        elif _is_root_key(key):
+            path = root
+        elif _is_group_key(key):
+            path = os.path.join(root, key.partition("|")[2][:-2])
+        elif not plant:
+            path = os.path.join(root, _source_folder(key))  # Kameraordner eines Log-Ordners ohne Anlagen
+        else:
+            plant_dir = view.plant_dirs.get(plant) or root
+            folder = "" if _is_plant_key(key) else _source_folder(key)
+            path = os.path.join(plant_dir, PLANT_LOG_SUBDIR, folder)
+            if _is_plant_key(key) and not os.path.isdir(path):
+                path = plant_dir  # Anlage noch ohne Reader-Logs
+        if path and os.path.isdir(path):
+            os.startfile(os.path.normpath(path))
+
+    # ------------------------------------------------------------------ #
+    #  Geladene Log-Ordner                                                 #
+    # ------------------------------------------------------------------ #
+    def _loaded_paths(self) -> list[str | None]:
+        """Aufgelöster Ordner je geladenem Log-Ordner (None, solange er noch nicht geladen ist)."""
+        roots = {root.entry: root.path for root in self._view.roots} if self._view is not None else {}
+        return [roots.get(entry) or entry for entry in self._log_dirs]
+
+    def _update_dir_list(self):
+        """Geladene Log-Ordner unter dem Knopf, jeder mit „−“ zum Entfernen aus der Ansicht."""
+        roots = {root.entry: root for root in self._view.roots} if self._view is not None else {}
+        rows = []
+        for entry in self._log_dirs:
+            root = roots.get(entry)
+            name = _short_path((root.path if root else "") or entry or "Log-Ordner aus config.json", 36)
+            if root is None:
+                rows.append((entry, f"{name}  ·  lädt …", TXT_LIGHT))
+            elif root.error:
+                rows.append((entry, f"⚠ {name}", DANGER))
+            else:
+                rows.append((entry, name, TXT_MID))
+        self.dir_button.configure(text="📂  Weiteren Log-Ordner auswählen" if self._log_dirs
+                                  else "📂  Log-Ordner auswählen")
+        if rows == self._dir_rows_shown:
+            return
+        self._dir_rows_shown = rows
+        for widget in self.dirs_frame.winfo_children():
+            widget.destroy()
+        for index, (entry, text, color) in enumerate(rows):
+            ctk.CTkLabel(self.dirs_frame, text=text, font=ctk.CTkFont(size=10), text_color=color, height=18,
+                         anchor="w").grid(row=index, column=0, sticky="w")
+            ctk.CTkButton(self.dirs_frame, text="−", width=22, height=18, corner_radius=4, fg_color="transparent",
+                          text_color=TXT_MID, hover_color=BORDER, font=ctk.CTkFont(size=14, weight="bold"),
+                          command=lambda e=entry: self._remove_log_dir(e)).grid(row=index, column=1, sticky="e")
+
+    def _add_log_dir(self):
+        """Weiteren Log-Ordner laden, z.B. von einer anderen Festplatte; er erscheint zusätzlich in der Ansicht."""
+        loaded = self._loaded_paths()
+        current = next((path for path in reversed(loaded) if path), None)
+        path = filedialog.askdirectory(parent=self, title="Log-Ordner auswählen", initialdir=current, mustexist=True)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        for other in filter(None, loaded):
+            if _same_path(path, other) or _is_inside(path, other):
+                messagebox.showinfo("Log-Ordner", f"Dieser Ordner ist bereits geladen:\n{other}", parent=self)
+                return
+        contained = [entry for entry, other in zip(self._log_dirs, loaded) if other and _is_inside(other, path)]
+        if contained and not messagebox.askyesno(
+                "Log-Ordner", f"{path} enthält bereits geladene Log-Ordner:\n\n" +
+                "\n".join(other for other in loaded if other and _is_inside(other, path)) +
+                "\n\nDiese durch den neuen Ordner ersetzen?", parent=self):
+            return
+        self._log_dirs = [entry for entry in self._log_dirs if entry not in contained] + [path]
+        self._on_log_dirs_changed()
+
+    def _remove_log_dir(self, entry: str | None):
+        """„−“: Log-Ordner aus der Ansicht entfernen (seine Dateien bleiben unverändert)."""
+        if entry in self._log_dirs:
+            self._log_dirs.remove(entry)
+            self._on_log_dirs_changed()
+
+    def _on_log_dirs_changed(self):
+        kept = set(filter(None, self._loaded_paths()))  # Auf-/Zuklappzustand entfernter Log-Ordner vergessen
+        self._expanded = {key for key in self._expanded if _root_of(key) in kept}
+        self._collapsed = {key for key in self._collapsed if _root_of(key) in kept}
+        _save_log_dirs(self._log_dirs)
+        self._update_dir_list()
+        self.status_label.configure(text="Lade Logs ...", text_color=TXT_MID)
+        self._request_refresh()
+
+    def _close_details(self):
+        self._detail_key = None
+        self._detail_record = None
+        self._detail_request += 1  # noch laufendes Laden der Details verwerfen
+        self.detail_panel.grid_remove()
+
+    # ------------------------------------------------------------------ #
+    #  Aufbewahrungsdauer der Bilder                                       #
+    # ------------------------------------------------------------------ #
+    def _update_retention_menu(self):
+        if self._retention_saving:
+            return
+        view = self._view
+        if view is None or view.retention_dir is None:
+            self.retention_menu.configure(state="disabled")
+            if view is not None:  # Anlagen-Ordner: gilt je Anlage, einstellbar nach Auswahl einer Anlage
+                self.retention_menu.set("je Anlage")
+            return
+        self.retention_menu.configure(state="normal")
+        self.retention_menu.set(_fmt_days(view.retention_days))
+
+    def _on_retention_selected(self, choice: str):
+        view = self._view
+        if view is None or view.retention_dir is None or self._retention_saving:
+            return
+        days, current = int(choice.split()[0]), view.retention_days
+        if days == current:
+            return
+        if days < current:
+            question = (f"Möchten Sie die Aufbewahrungsdauer wirklich auf {days} Tage reduzieren?\n\n"
+                        f"Die Bilder aller Scans, die länger als {days} Tage her sind, werden sofort und dauerhaft "
+                        f"gelöscht. Alle anderen Scan-Daten bleiben erhalten.")
+        else:
+            question = (f"Möchten Sie die Aufbewahrungsdauer wirklich auf {days} Tage erhöhen?\n\n"
+                        f"Bereits gelöschte Bilder können nicht wiederhergestellt werden.")
+        plant = _plant_name(_plant_of(view.params[1]))
+        owner = f"der Anlage {plant} " if plant else ""
+        question += f"\n\nGilt für alle Kameras {owner}in:\n{view.retention_dir}"
+        if not messagebox.askyesno("Aufbewahrungsdauer der Bilder", question, parent=self,
+                                   icon=messagebox.WARNING if days < current else messagebox.QUESTION):
+            self.retention_menu.set(_fmt_days(current))
+            return
+        self._retention_saving = True
+        self.retention_menu.configure(state="disabled")
+        self.status_label.configure(text=f"Lösche Bilder älter als {days} Tage ...", text_color=TXT_MID)
+        self._tasks.put(("retention", (view.retention_dir, days)))
+
+    def _on_retention(self, result: tuple):
+        days, deleted = result
+        self._retention_saving = False
+        self.retention_menu.configure(state="normal")
+        self.retention_menu.set(_fmt_days(days))
+        self._request_refresh()
+        messagebox.showinfo("Aufbewahrungsdauer der Bilder",
+                            f"Bilder werden jetzt nach {days} Tagen gelöscht.\n\n{_fmt_int(deleted)} Bild(er) älterer "
+                            f"Scans gelöscht, alle anderen Scan-Daten bleiben erhalten.", parent=self)
 
     # ------------------------------------------------------------------ #
     #  Dashboard                                                           #
     # ------------------------------------------------------------------ #
     def _update_visible_tab(self):
-        if self.tabview.get() == "Dashboard":
+        tab = self.tabview.get()
+        self._fit_detail_panel(tab)
+        if tab == "Dashboard":
             if self._charts_dirty:
                 self._schedule_charts()
+        elif tab == TRAY_TAB:
+            if self._trays_dirty:
+                self._render_trays()
         elif self._table_dirty:
             self._apply_filters()
 
@@ -1126,7 +2589,8 @@ class LogAnalyzerApp(ctk.CTk):
         self.lbl_success.configure(text=f"✓ {_fmt_int(stats.success)}")
         self.lbl_fail.configure(text=f"✗ {_fmt_int(stats.total - stats.success)}")
         self.kpi_duration.configure(text=f"{_fmt_int(round(stats.avg_ms))} ms")
-        self.kpi_duration_sub.configure(text=f"Median {_fmt_int(stats.median_ms)}  ·  P95 {_fmt_int(stats.p95_ms)}")
+        self.kpi_duration_sub.configure(text=f"50 % ≤ {_fmt_int(stats.median_ms)} ms\n"
+                                             f"95 % ≤ {_fmt_int(stats.p95_ms)} ms")
         last = stats.last
         self.kpi_last.configure(text=_fmt_ago(time.time() - last.epoch) if last.epoch else "—")
         self.kpi_last_sub.configure(text=f"{last.code or 'Fehlgeschlagen'}  ·  {labels.get(last.source, last.source)}",
@@ -1316,6 +2780,62 @@ class LogAnalyzerApp(ctk.CTk):
         self._on_filters_changed()
 
     # ------------------------------------------------------------------ #
+    #  Tray Statistics                                                     #
+    # ------------------------------------------------------------------ #
+    def _fit_detail_panel(self, tab: str):
+        """Die Scan-Details gehören zur Tabelle der Scans: neben den Horden ausgeblendet, danach wieder da."""
+        if tab == TRAY_TAB:
+            if self.detail_panel.winfo_manager():
+                self.detail_panel.grid_remove()
+                self._detail_hidden = True
+        elif self._detail_hidden:
+            self._detail_hidden = False
+            self.detail_panel.grid()
+
+    def _open_explorer(self):
+        self.tabview.set("Log-Explorer")
+        self._fit_detail_panel("Log-Explorer")
+        self._on_filters_changed()
+
+    def _render_trays(self, to_top: bool = False):
+        self._trays_dirty = False
+        view = self._view
+        hordes = view.hordes if view else []
+        query = self.tray_search.get().strip().upper()
+        shown = [h for h in hordes if query in h.code.upper()] if query else hordes
+        if hordes:
+            empty = "Keine Horde gefunden."
+        else:
+            empty = "Keine gelesenen Horden im gewählten Zeitraum."
+        self.tray_table.set_rows(shown, empty, to_top)
+        count = len(shown)
+        self.tray_summary.configure(text=f"{_fmt_int(count)} {'Horde' if count == 1 else 'Horden'}  ·  "
+                                         f"{_fmt_int(sum(h.scans for h in shown))} Scans" if hordes else "")
+        unassigned = view.unassigned if view else 0
+        if unassigned:
+            noun = "Fehlschlag" if unassigned == 1 else "Fehlschläge"
+            text = f"⚠ {_fmt_int(unassigned)} {noun} ohne Horde – zuordnen ›"
+            if self.tray_unassigned.cget("text") != text:
+                self.tray_unassigned.configure(text=text)
+            self.tray_unassigned.pack(side="right")
+        else:
+            self.tray_unassigned.pack_forget()
+
+    def _on_tray_click(self, code: str, category: str | None):
+        """Klick auf eine Horde zeigt ihre Scans im Log-Explorer, Klick auf einen Balken nur die dieser Kategorie."""
+        self._reset_filters(apply=False)
+        self.search_entry.insert(0, code)
+        status = {"verified": "Verifiziert", "unverified": "Unbestätigt", "failed": "Fehlgeschlagen"}.get(category)
+        if status:
+            self.filter_status.set(status)
+        self._open_explorer()
+
+    def _show_unassigned(self):
+        self._reset_filters(apply=False)
+        self.filter_status.set("Ohne Horde")
+        self._open_explorer()
+
+    # ------------------------------------------------------------------ #
     #  Log-Explorer                                                        #
     # ------------------------------------------------------------------ #
     def _on_search_key(self, _event=None):
@@ -1342,9 +2862,11 @@ class LogAnalyzerApp(ctk.CTk):
         if reset_page:
             self._page_limit = PAGE_SIZE
         records = self._view.records if self._view else []
+        assigned = self._view.assignments if self._view else {}
         query = self.search_entry.get().strip().lower()
         if query:
-            records = [r for r in records if query in r.search]
+            records = [r for r in records if query in r.search
+                       or (r.scan_id in assigned and query in assigned[r.scan_id].lower())]
         grade = self.filter_grade.get()
         if grade != GRADE_FILTERS[0]:
             grade = grade[-1]
@@ -1354,12 +2876,18 @@ class LogAnalyzerApp(ctk.CTk):
             records = [r for r in records if r.success]
         elif status == "Fehlgeschlagen":
             records = [r for r in records if not r.success]
+        elif status == "Ohne Horde":
+            records = [r for r in records if not r.success and r.scan_id not in assigned]
+        elif status == "Unbestätigt":
+            records = [r for r in records if r.success and r.method != "Verifiziert"]
         elif status != STATUS_FILTERS[0]:
             records = [r for r in records if r.method == status]
         if self.filter_slow.get():
             records = [r for r in records if r.total_ms > SLOW_SCAN_MS]
-        if self.filter_images.get():
-            records = [r for r in records if r.has_image]
+        if self.filter_images.get() and self._view is not None:
+            now = time.time()
+            cutoffs = _image_cutoffs(self._view.sources, self._view.retention, now)
+            records = [r for r in records if _image_kept(r, cutoffs.get(r.source, now))]
         if self._sort_column is not None:
             records = sorted(records, key=SORT_KEYS[self._sort_column], reverse=self._sort_desc)
         self._filtered = records
@@ -1375,6 +2903,7 @@ class LogAnalyzerApp(ctk.CTk):
             anchor = keys[top] if top > 0 else ""
         rows = self._filtered[:self._page_limit]
         labels = self._view.labels if self._view else {}
+        assigned = self._view.assignments if self._view else {}
 
         self._hover_iid = ""
         tree.delete(*tree.get_children())
@@ -1382,9 +2911,12 @@ class LogAnalyzerApp(ctk.CTk):
         for record in rows:
             self._rows[record.key] = record
             when = datetime.fromtimestamp(record.epoch).strftime("%d.%m. %H:%M:%S") if record.epoch else "—"
+            code = record.code or "—"
+            if not record.success and record.scan_id in assigned:
+                code = f"→ {assigned[record.scan_id]}"
             tree.insert("", "end", iid=record.key, image=self._badges.get(record.grade, ""),
                         tags=() if record.success else ("fail",),
-                        values=(when, labels.get(record.source, record.source), record.code or "—", record.method,
+                        values=(when, labels.get(record.source, record.source), code, record.method,
                                 f"{record.confidence * 100:.0f} %", f"{_fmt_int(record.total_ms)} ms",
                                 ", ".join(record.flags), record.scan_id))
         keep = [iid for iid in selected if iid in self._rows]
@@ -1393,7 +2925,7 @@ class LogAnalyzerApp(ctk.CTk):
         if anchor in self._rows:
             tree.yview_moveto(tree.index(anchor) / max(1, len(rows)))
 
-        if rows:
+        if rows or (self._view is not None and not self._view.roots):  # ohne Log-Ordner: nur der Hinweis darüber
             self.empty_label.place_forget()
         else:
             has_data = bool(self._view and self._view.records)
@@ -1449,6 +2981,23 @@ class LogAnalyzerApp(ctk.CTk):
                 self._set_row_hover("")
             self._show_details(self._rows[key])
 
+    def _on_tree_double_click(self, event):
+        """Doppelklick auf einen Scan öffnet sein Bild, sobald die Details geladen sind."""
+        if self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return
+        record = self._rows.get(self.tree.identify_row(event.y))
+        if record is None:
+            return
+        if not record.has_image:
+            messagebox.showinfo("Kein Bild", "Zu diesem Scan wurde kein Bild gespeichert.\n\nBilder erfolgreicher Scans "
+                                             "speichert der DataMatrixReader nur mit „Bilder aller Codes speich.“.")
+            return
+        if record.key != self._detail_key:
+            self._show_details(record)
+        self._open_image_key = record.key
+        if self._detail_loaded:
+            self._open_detail_image()
+
     def _on_tree_motion(self, event):
         iid = self.tree.identify_row(event.y)
         self._set_row_hover("" if iid in self.tree.selection() else iid)
@@ -1491,6 +3040,7 @@ class LogAnalyzerApp(ctk.CTk):
         removed, images = result
         self._all_filtered_selected = False
         self._detail_key = None
+        self._detail_record = None
         self._request_refresh()
         messagebox.showinfo("Gelöscht", f"{_fmt_int(removed)} Scan(s) und {_fmt_int(images)} Bild(er) gelöscht.")
 
@@ -1518,7 +3068,12 @@ class LogAnalyzerApp(ctk.CTk):
 
     def _show_details(self, record: ScanRecord):
         self._detail_key = record.key
+        self._detail_record = record
+        self._detail_scan_id = record.scan_id
         self._detail_request += 1
+        self._detail_loaded = False
+        self._detail_image_path = None
+        self._open_image_key = None
         if not self.detail_panel.winfo_ismapped():
             self.detail_panel.grid()
         labels = self._view.labels if self._view else {}
@@ -1527,6 +3082,7 @@ class LogAnalyzerApp(ctk.CTk):
         self._set_detail("Zeitstempel", when)
         self._set_detail("Kamera", labels.get(record.source, record.source))
         self._set_detail("Endergebnis", record.code or "Fehlgeschlagen", SUCCESS if record.success else DANGER)
+        self._update_detail_horde()
         self._set_detail("Methode", record.method)
         self._set_detail("Konfidenz", _fmt_pct(record.confidence * 100))
         self._set_detail("Dauer", f"{_fmt_int(record.total_ms)} ms")
@@ -1536,28 +3092,21 @@ class LogAnalyzerApp(ctk.CTk):
         self.image_container.grid_remove()
         scaling = ctk.ScalingTracker.get_widget_scaling(self)
         size = (int(DETAIL_IMAGE_SIZE[0] * scaling), int(DETAIL_IMAGE_SIZE[1] * scaling))
-        log_dir = self._view.log_dir if self._view else ""
-        threading.Thread(target=self._load_details, args=(self._detail_request, record, log_dir, size),
-                         daemon=True).start()
+        threading.Thread(target=self._load_details, args=(self._detail_request, record, size), daemon=True).start()
 
-    def _load_details(self, request: int, record: ScanRecord, log_dir: str, size: tuple):
+    def _load_details(self, request: int, record: ScanRecord, size: tuple):
         """Hintergrund: vollständigen Datensatz und verkleinertes Bild laden."""
         data = LogStore.read_full(record)
         image = image_path = None
         relative = ((data or {}).get("image") or {}).get("path")
         if relative:
-            for candidate in (os.path.join(os.path.dirname(record.path), relative), os.path.join(log_dir, relative)):
+            for candidate in (os.path.join(os.path.dirname(record.path), relative),
+                              os.path.join(_record_log_dir(record), relative)):
                 if os.path.isfile(candidate):
                     image_path = candidate
                     break
         if image_path:
-            try:
-                with Image.open(image_path) as source:
-                    source.draft("RGB", (size[0] * 2, size[1] * 2))  # JPEG direkt verkleinert dekodieren
-                    image = source.convert("RGB")
-                image.thumbnail(size)
-            except (OSError, ValueError):
-                image = None
+            image = _thumbnail(image_path, size)
         self._results.put(("detail", (request, data, image, image_path)))
 
     def _on_detail(self, payload: tuple):
@@ -1565,16 +3114,15 @@ class LogAnalyzerApp(ctk.CTk):
         if request != self._detail_request:
             return
         data = data or {}
-        dmtx, ocr = data.get("dmtx") or {}, data.get("ocr") or {}
+        dmtx = data.get("dmtx") or {}
         timing, meta = data.get("timing") or {}, data.get("meta") or {}
         yolo = (data.get("detection") or {}).get("yolo_conf")
         missing = "—" if data else "Datensatz nicht lesbar"
         self._set_detail("DMTX", dmtx.get("text") or ("Nicht lesbar" if data else missing))
-        self._set_detail("OCR", ocr.get("text") or ocr.get("partial") or ("Nicht lesbar" if data else missing))
+        self._set_detail("OCR", _fmt_ocr(data) if data else missing)
         self._set_detail("YOLO Conf", _fmt_pct(float(yolo) * 100) if yolo else missing)
         if timing:
-            self._set_detail("Dauer", f"{_fmt_int(timing.get('total_ms') or 0)} ms\n(YOLO: {timing.get('yolo_ms', 0)} ms, "
-                                      f"OCR: {timing.get('ocr_ms', 0)} ms, DMX: {timing.get('dmtx_ms', 0)} ms)")
+            self._set_detail("Dauer", _fmt_duration(timing))
         trigger, port = meta.get("trigger"), meta.get("port")
         self._set_detail("Trigger", f"{trigger or '—'}  (Port {port})" if port else (trigger or missing))
         model, serial = meta.get("camera_model"), meta.get("camera_serial")
@@ -1587,18 +3135,101 @@ class LogAnalyzerApp(ctk.CTk):
         self._set_detail("Version", f"v{version}{auto_exposure}" if version else missing)
 
         self._detail_image_path = image_path
+        self._detail_loaded = True
         if image is None:
             self.image_container.grid_remove()
-            return
-        scaling = ctk.ScalingTracker.get_widget_scaling(self)
-        self._detail_image = ctk.CTkImage(light_image=image, dark_image=image,
-                                          size=(int(image.width / scaling), int(image.height / scaling)))
-        self.image_label.configure(image=self._detail_image)
-        self.image_container.grid(row=1, column=0, padx=16, pady=4, sticky="ew")
+        else:
+            scaling = ctk.ScalingTracker.get_widget_scaling(self)
+            self._detail_image = ctk.CTkImage(light_image=image, dark_image=image,
+                                              size=(int(image.width / scaling), int(image.height / scaling)))
+            self.image_label.configure(image=self._detail_image)
+            self.image_container.grid(row=1, column=0, padx=16, pady=4, sticky="ew")
+        if self._open_image_key is not None and self._open_image_key == self._detail_key:
+            self._open_detail_image()
 
     def _open_detail_image(self, _event=None):
+        self._open_image_key = None
         if self._detail_image_path and os.path.isfile(self._detail_image_path):
             os.startfile(self._detail_image_path)
+        elif self._view is not None and self._detail_record is not None \
+                and not self._view.image_kept(self._detail_record):
+            messagebox.showinfo("Bild gelöscht", self._expired_image_text(self._detail_record))
+        else:
+            messagebox.showinfo("Bild nicht gefunden", "Das gespeicherte Bild zu diesem Scan wurde nicht gefunden "
+                                                      "(verschoben oder gelöscht).")
+
+    def _expired_image_text(self, record: ScanRecord) -> str:
+        days = self._view.retention_of(record.source) if self._view else DEFAULT_IMAGE_RETENTION_DAYS
+        return (f"Das Bild zu diesem Scan wurde gelöscht, weil der Scan länger als {days} Tage her ist "
+                f"(Aufbewahrungsdauer, einstellbar unter „Bilder löschen nach“).\n\nAlle anderen Daten des Scans "
+                f"bleiben erhalten.")
+
+    def _copy_scan_id(self, _event=None):
+        if not self._detail_scan_id:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(self._detail_scan_id)
+        self.copy_button.configure(text="✓", text_color=SUCCESS)
+        if self._copy_reset_job is not None:
+            self.after_cancel(self._copy_reset_job)
+        self._copy_reset_job = self.after(1500, self._reset_copy_button)
+
+    def _reset_copy_button(self):
+        self._copy_reset_job = None
+        self.copy_button.configure(text=COPY_ICON, text_color=ACCENT)
+
+    # ------------------------------------------------------------------ #
+    #  Fehlschläge einer Horde zuordnen                                    #
+    # ------------------------------------------------------------------ #
+    def _update_detail_horde(self):
+        """Zeile „Horde“ in den Details, nur bei Fehlschlägen: zugeordnete Horde oder „Nicht zugeordnet“."""
+        record, row = self._detail_record, self._detail_rows["Horde"]
+        if record is None or record.success:
+            row.pack_forget()
+            return
+        code = (self._view.assignments if self._view else {}).get(record.scan_id)
+        self._set_detail("Horde", code or "Nicht zugeordnet", TXT_DARK if code else WARN)
+        self.assign_button.configure(text="Ändern" if code else "Zuordnen")
+        if not row.winfo_manager():
+            row.pack(fill="x", pady=2, after=self._detail_rows["Endergebnis"])
+
+    def _assign_horde(self):
+        """Ausgewählte Fehlschläge (sonst den angezeigten) einer Horde zuordnen."""
+        record, view = self._detail_record, self._view
+        if record is None or view is None:
+            return
+        targets = [r for r in self._selected_records() if not r.success and r.scan_id]
+        if not any(r is record for r in targets):
+            targets = [record] if record.scan_id else []
+        if not targets:
+            messagebox.showinfo("Horde zuordnen",
+                                "Dieser Scan hat keine Scan-ID und kann keiner Horde zugeordnet werden.")
+            return
+
+        current = {view.assignments.get(r.scan_id) for r in targets}
+        initial = next(iter(current)) if len(current) == 1 and None not in current else ""
+
+        first = datetime.fromtimestamp(min(r.epoch for r in targets))
+        last = datetime.fromtimestamp(max(r.epoch for r in targets))
+        when = f"{first:%d.%m.%Y %H:%M:%S}"
+        if last != first:
+            when += f" – {last:%H:%M:%S}" if last.date() == first.date() else f" – {last:%d.%m.%Y %H:%M:%S}"
+        cameras = ", ".join(sorted({view.labels.get(r.source, r.source) for r in targets}))
+        what = (f"Fehlschlag {targets[0].scan_id}" if len(targets) == 1
+                else f"{_fmt_int(len(targets))} ausgewählte Fehlschläge (Bild: angezeigter Scan)")
+        image_path = self._detail_image_path if self._detail_loaded else None  # Pfad schon für die Details gesucht
+        image = None
+        if image_path:
+            scaling = ctk.ScalingTracker.get_widget_scaling(self)
+            width, height = DIALOG_IMAGE_SIZE
+            image = _thumbnail(image_path, (int(width * scaling), int(height * scaling)))
+        dialog = HordeDialog(self, f"{what}\n{cameras}  ·  {when}", initial, current != {None}, image, image_path)
+        self.wait_window(dialog)
+        if dialog.result is not None:
+            self._tasks.put(("assign", (targets, dialog.result or None)))
+
+    def _on_assign(self, _result: tuple):
+        self._request_refresh()
 
 
 if __name__ == "__main__":

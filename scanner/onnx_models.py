@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Alexandros Kremidas
-"""Trainierte KI-Modelle (ONNX Runtime): PACC-Zeichenklassifikator und MicroUNet-DataMatrix-Binarisierer."""
+"""Trainierte KI-Modelle (ONNX Runtime): PACC-Zeichenklassifikator."""
 
 import logging
 import os
@@ -67,24 +67,3 @@ def predict_pacc(image: np.ndarray) -> tuple[str | None, float]:
         logger.debug(f"PACC Inferenz Fehler: {e}")
 
     return None, 0.0
-
-
-def unet_binarize(image: np.ndarray) -> np.ndarray | None:
-    """MicroUNet-Binarisierung (~8-10 ms): sauberes Schwarz-Weiß-Bild der DataMatrix (uint8 0/255) oder None."""
-    session = _load_session('unet_binarizer.onnx', "MicroUNet DataMatrix-Binarisierer")
-    if session is None or image is None or image.size == 0:
-        return None
-
-    try:
-        gray = to_gray(image)
-        h, w = gray.shape[:2]
-        resized = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
-        inp = (resized.astype(np.float32) / 255.0)[np.newaxis, np.newaxis, :, :]
-        out_map = session.run(None, {"input": inp})[0][0, 0]
-
-        sig_map = 1.0 / (1.0 + np.exp(-out_map))
-        bin_128 = np.where(sig_map >= 0.5, 255, 0).astype(np.uint8)
-        return cv2.resize(bin_128, (w, h), interpolation=cv2.INTER_NEAREST)
-    except Exception as e:
-        logger.debug(f"MicroUNet Binarizer Fehler: {e}")
-        return None

@@ -1,13 +1,15 @@
 # Copyright (c) 2026 Alexandros Kremidas
-"""create_v25_release.py — Baut DataDetector_v25_Release.zip: Projekt + Python-Laufzeit + fixierte Offline-Wheels."""
+"""create_v30_release.py — Baut DataDetector_v30_Release.zip: Projekt + Python-Laufzeit + fixierte Offline-Wheels."""
 
+import glob
+import json
 import os
 import shutil
 import subprocess
 import time
 import zipfile
 
-VERSION = "v25"
+VERSION = "v30"
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 RELEASES_DIR = os.path.join(PROJECT_DIR, "releases")
 BUILD_DIR = os.path.join(RELEASES_DIR, f"_build_{VERSION}")
@@ -24,9 +26,26 @@ EXCLUDE_DIRS = {
     "scratch", ".gemini", "releases", "temp_ls_export",
     "packages", "training_data_splits", "benchmarks_split_results",
 }
-EXCLUDE_EXTENSIONS = {".zip", ".pyc", ".log"}
-EXCLUDE_FILES = {"app_debug.log", "vision_network_main.log", "diagnose_output.txt", "test_5_output.txt", "debug_gamma_output.txt", "crash.log"}
-STORED_EXTENSIONS = {".whl", ".pt", ".pth", ".onnx", ".jpg", ".jpeg", ".png"}
+EXCLUDE_EXTENSIONS = {".zip", ".pyc", ".log", ".lnk"}  # .lnk: absolute Pfade dieses PCs, setup.bat legt sie neu an
+EXCLUDE_FILES = {"app_debug.log", "vision_network_main.log", "diagnose_output.txt", "test_5_output.txt", "debug_gamma_output.txt", "crash.log",
+                 "log_analyzer_settings.json", "Kamera bennen.txt",  # Kamera bennen.txt: MAC/IP einer Kamera
+                 "config.json", "config_backup.json", "config.json.tmp"}  # statt der Config dieses PCs: CONFIG_TEMPLATE
+# config.json im Paket: bei der Inbetriebnahme auszufüllen; leere Namen/Ports/Anlagen-Ordner = Standardwerte
+CONFIG_TEMPLATE = {
+    "plants_dir": "",
+    "plant": "",
+    "cameras": [
+        {"id": "cam1", "name": "", "camera_ip": "", "port": ""},
+        {"id": "cam2", "name": "", "camera_ip": "", "port": ""},
+    ],
+}
+STORED_EXTENSIONS = {".whl", ".pt", ".pth", ".onnx", ".jpg", ".jpeg", ".png", ".ico"}
+# Zusatzsoftware für neue Anlagen-PCs (im Projektordner, nicht im Git): entpackt nach Zusatzsoftware/<Name>/
+EXTRA_SOFTWARE = {
+    "AutoLogon": "AutoLogon*.zip",                             # Sysinternals Autologon: Windows meldet sich selbst an
+    "IDS_peak": "ids-peak-win-standard-setup-64-*.zip",        # IDS peak: Kameratreiber und ids_ipconfig
+}
+EXTRA_DIR = "Zusatzsoftware"
 
 
 def find_base_python() -> str:
@@ -79,6 +98,33 @@ def write_lock(wheels: list[str]) -> None:
         f.write("\n".join(lines) + "\n")
 
 
+def find_extra_software() -> dict[str, str]:
+    """Name → Installer-ZIP im Projektordner (bei mehreren Versionen die neueste); fehlt eine, bricht der Build ab."""
+    found = {}
+    for name, pattern in EXTRA_SOFTWARE.items():
+        matches = sorted(glob.glob(os.path.join(PROJECT_DIR, pattern)), key=os.path.getmtime)
+        if not matches:
+            raise SystemExit(f"[FEHLER] Zusatzsoftware {name} fehlt: {pattern} im Projektordner ablegen.")
+        found[name] = matches[-1]
+    return found
+
+
+def add_archive(z: zipfile.ZipFile, archive: str, arc_dir: str, stats: dict) -> None:
+    """Inhalt eines Installer-ZIPs entpackt übernehmen (große Setups ohne sie in den Speicher zu laden)."""
+    with zipfile.ZipFile(archive) as source:
+        for info in source.infolist():
+            if info.is_dir():
+                continue
+            target = zipfile.ZipInfo(f"{arc_dir}/{info.filename}", info.date_time)
+            target.compress_type = info.compress_type if info.compress_type in (zipfile.ZIP_STORED,
+                                                                                zipfile.ZIP_DEFLATED) else zipfile.ZIP_DEFLATED
+            target.external_attr = info.external_attr
+            with source.open(info) as src, z.open(target, "w", force_zip64=True) as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            stats["files"] += 1
+            stats["bytes"] += info.file_size
+
+
 def iter_project_files():
     for root, dirs, files in os.walk(PROJECT_DIR):
         dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
@@ -117,6 +163,7 @@ def create_release():
     t0 = time.time()
     os.makedirs(BUILD_DIR, exist_ok=True)
     base_python = find_base_python()
+    extras = find_extra_software()
 
     print(f"[1/3] Lade fixierte Wheels nach {WHEEL_DIR} ...")
     wheels = download_wheels()
@@ -128,11 +175,16 @@ def create_release():
     with zipfile.ZipFile(OUTPUT_ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for abs_path, arc_path in iter_project_files():
             add_file(z, abs_path, arc_path, stats)
+        z.writestr("config.json", json.dumps(CONFIG_TEMPLATE, indent=4) + "\n")
+        stats["files"] += 1
         for wheel in wheels:
             add_file(z, os.path.join(WHEEL_DIR, wheel), os.path.join("packages", wheel), stats)
         add_file(z, LOCK_FILE, "requirements_lock.txt", stats)
         for abs_path, arc_path in iter_runtime_files(base_python):
             add_file(z, abs_path, arc_path, stats)
+        for name, archive in extras.items():
+            print(f"      {EXTRA_DIR}/{name}  <-  {os.path.basename(archive)}")
+            add_archive(z, archive, f"{EXTRA_DIR}/{name}", stats)
 
     print("[3/3] Fertig.")
     print("\n==============================================")

@@ -67,13 +67,3 @@ def ocr_failed() -> dict:
         "missing_positions": [],
         "raw_candidate": None,
     }
-
-
-def dmx_blocked(method_detail: str, observed_grid=None) -> dict:
-    return {
-        "status": "blocked",
-        "text": None,
-        "method_detail": method_detail,
-        "confidence": 0.0,
-        "observed_grid": observed_grid,
-    }

@@ -204,11 +204,6 @@ def generate_reference_grid(text: str) -> np.ndarray | None:
     return full
 
 
-@lru_cache(maxsize=512)
-def cached_reference_grid(text: str) -> np.ndarray | None:
-    return generate_reference_grid(text)
-
-
 @lru_cache(maxsize=1)
 def all_code_grids() -> tuple[list[str], np.ndarray]:
     """Alle 4.000 gültigen Codes (A000-W999) und ihre flachen Referenzgitter als Matrix (4000, 100)."""

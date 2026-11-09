@@ -10,22 +10,20 @@ Ablauf: schnelle DataMatrix-Stufen (scan_fast: zxing, Modul-Decoder) laufen imme
 import logging
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 
-from . import config
-from .code_format import dmx_text_to_code, is_valid_horden_code, normalize_ocr_confusions
-from .dmx_decoder import decode_zxing_stream, scan_datamatrix_pipeline, zxing_dmx_stream
-from .dmx_module_reader import read_dmx_modules, text_crop_from_quad
-from .fusion import merge_results, try_reconstruct
+from . import config, timing
+from .code_format import is_valid_horden_code, normalize_ocr_confusions
+from .dmx_decoder import decode_zxing_stream, zxing_dmx_stream
+from .dmx_module_reader import (BLUR_MIN_FRAME_T, blur_candidates, confirm_with_text, read_dmx_modules,
+                                text_crop_from_quad, text_line_from_quad)
+from .fusion import merge_results
 from .image_ops import deskew_crop, gamma_lut, to_gray
-from .ocr import read_ocr_with_status
+from .ocr import read_ocr_with_status, score_text_candidates
 from .onnx_models import predict_pacc
-from .ref_images import scan_reference_image_pipeline
-from .results import (aborted_result, dmx_blocked, dmx_final_result, dmx_soft_result, error_result, ocr_failed,
-                      scan_result)
+from .results import aborted_result, dmx_final_result, dmx_soft_result, error_result, ocr_failed, scan_result
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +67,16 @@ def _module_result(module: dict) -> dict:
     if module["tier"] == "soft":
         result = dmx_soft_result(module["code"], f"DataMatrix Modulabgleich (NCC {module['ncc']:.2f}, "
                                                  f"Marge {module['margin']:.2f})", round(module["ncc"], 2))
+    elif module["tier"] == "soft_text" and module["text_reading"] == module["code"]:
+        # Die freie Lesung der Klarschrift nennt denselben Code: zwei unabhängige Quellen wie in scan_2class()
+        result = scan_result(True, module["code"], "Verifiziert", round(module["blur_ncc"], 2), dmtx=module["code"],
+                             ocr=module["code"], verified=True, partial=module["code"])
+        result["method_detail"] = (f"DataMatrix-Modulabgleich (Unschärfemodell, NCC {module['blur_ncc']:.2f}, "
+                                   f"Marge {module['blur_margin']:.2f}) + OCR übereinstimmend")
+    elif module["tier"] == "soft_text":
+        result = dmx_soft_result(module["code"], f"DataMatrix Modulabgleich (Unschärfemodell, NCC "
+                                                 f"{module['blur_ncc']:.2f}, Marge {module['blur_margin']:.2f}) + "
+                                                 f"Klarschrift bestätigt", round(module["blur_ncc"], 2))
     else:
         erasures = f" + {module['erasures']} Löschungen" if module["tier"] == "rs_erasure" else ""
         result = dmx_final_result(module["code"], f"DataMatrix dekodiert (Modul-Decoder, Reed-Solomon{erasures})")
@@ -77,17 +85,50 @@ def _module_result(module: dict) -> dict:
         "frame_t": round(module["frame_t"], 2), "rs_errors": module["rs_errors"], "erasures": module["erasures"],
         "quad": None if module["quad"] is None else [[round(float(v), 1) for v in p] for p in module["quad"]],
     }
+    if module["tier"] == "soft_text":
+        result["_module"].update(blur_ncc=round(module["blur_ncc"], 3), blur_margin=round(module["blur_margin"], 3),
+                                 text_lead=round(module["text_lead"], 2), text_reading=module["text_reading"])
     return result
 
 
+def _confirm_blurred_by_text(frame: np.ndarray, module: dict) -> bool:
+    """
+    Unscharfes Symbol unter den Soft-Schwellen: das Codebuch mit Unschärfemodell nennt Kandidaten, der OCR-Erkenner
+    bewertet sie auf der entzerrten Klarschriftzeile; nur wenn beide Quellen eindeutig denselben Code nennen, wird
+    er übernommen (Stufe "soft_text"; verifiziert, wenn auch die freie Lesung der Zeile genau dieser Code ist).
+    """
+    gray = to_gray(frame)
+    blurred = blur_candidates(gray, module["quad"], module["frame_t"])
+    if blurred is None:
+        return False
+    candidates, strict = blurred
+    scores, reading = score_text_candidates(text_line_from_quad(gray, module["quad"]),
+                                            [code for code, _ in candidates])
+    accepted, lead = confirm_with_text(candidates, scores, strict)
+    best, ncc = candidates[0]
+    logger.info(f"[MODUL] Unschärfemodell{' (strenge Stufe)' if strict else ''} '{best}' (NCC {ncc:.2f}, "
+                f"Marge {ncc - candidates[1][1]:.2f}, Rahmen t={module['frame_t']:.2f}), Klarschrift '{reading}', "
+                f"kleinster Abstand zu den Konkurrenten {lead:+.1f} → "
+                f"{'angenommen' if accepted else 'nicht eindeutig'}.")
+    if accepted:
+        module.update(code=best, tier="soft_text", blur_ncc=ncc, blur_margin=ncc - candidates[1][1], text_lead=lead,
+                      text_reading=reading)
+    return accepted
+
+
 def _dmx_search_boxes(detections: list[dict]) -> list[tuple]:
-    """YOLO-DataMatrix-Boxen (beste zuerst); ohne DMX-Detektion die aus der Textbox abgeleitete Box."""
+    """
+    YOLO-DataMatrix-Boxen (beste zuerst); ohne DMX-Detektion die aus der Text-Box abgeleitete Box und als zweite
+    ein breiter Suchbereich um den Text, falls ein Etikett anders liegt als gemessen.
+    """
     boxes = [det["box"] for det in sorted(detections, key=lambda d: d.get("conf", 0.0), reverse=True)
              if det.get("cls") == 0]
     if not boxes and detections:
-        dmx_det, _ = select_label_detections(detections)
+        dmx_det, txt_det = select_label_detections(detections)
         if dmx_det is not None:
             boxes = [dmx_det["box"]]
+            if dmx_det.get("derived") and txt_det is not None:
+                boxes.append(_derive_neighbor_box(txt_det["box"]))
     return boxes
 
 
@@ -96,7 +137,7 @@ def scan_fast(frame: np.ndarray, detections=(), deadline: float | None = None, z
     """
     Schnelle DataMatrix-Stufen, in dieser Reihenfolge: zxing auf Rohausschnitten und günstigen Varianten →
     Modul-Decoder mit Reed-Solomon-Bestätigung → restliche zxing-Varianten → Modul-Decoder per
-    Codebuch-Abgleich (Soft).
+    Codebuch-Abgleich (Soft) → unscharfes Symbol: Codebuch mit Unschärfemodell + Klarschrift.
 
     Args:
         frame: Kamerabild (BGR oder Graustufen).
@@ -113,24 +154,37 @@ def scan_fast(frame: np.ndarray, detections=(), deadline: float | None = None, z
         return None
     boxes = _dmx_search_boxes(list(detections))
     stream = zxing_dmx_stream(frame, boxes)
-    code, detail = decode_zxing_stream(stream, _ZXING_FIRST_PASS)
+    with timing.stage("zxing"):
+        code, detail = decode_zxing_stream(stream, _ZXING_FIRST_PASS)
     if code:
         return dmx_final_result(code, f"DataMatrix dekodiert (zxing-cpp, {detail})")
 
     module = None
     if config.USE_MODULE_READER:
         try:
-            module = read_dmx_modules(frame, boxes, deadline)
+            with timing.stage("module"):
+                module = read_dmx_modules(frame, boxes, deadline)
         except Exception as e:
             logger.warning(f"[MODUL] Modul-Decoder Fehler: {e}")
         if module is not None and module["tier"] in ("rs", "rs_erasure"):
             return _module_result(module)
 
-    code, detail = decode_zxing_stream(stream) if zxing_rest else (None, None)
+    code, detail = None, None
+    if zxing_rest:
+        with timing.stage("zxing"):
+            code, detail = decode_zxing_stream(stream)
     if code:
         return dmx_final_result(code, f"DataMatrix dekodiert (zxing-cpp, {detail})")
     if module is not None and module["tier"] == "soft":
         return _module_result(module)
+    if config.USE_TEXT_CONFIRMATION and module is not None and module["tier"] is None and module["quad"] is not None \
+            and not module.get("conflict") and module["frame_t"] >= BLUR_MIN_FRAME_T:
+        try:
+            with timing.stage("ocr"):
+                if _confirm_blurred_by_text(frame, module):
+                    return _module_result(module)
+        except Exception as e:
+            logger.warning(f"[MODUL] Klarschrift-Abgleich Fehler: {e}")
     if hints is not None and module is not None and module["quad"] is not None:
         hints["module"] = module
     return None
@@ -165,51 +219,6 @@ def _ocr_confirmed_module_result(hint: dict, ocr_result: dict) -> dict | None:
 # --------------------------------------------------------------------------- #
 #  Crop-Pipelines                                                              #
 # --------------------------------------------------------------------------- #
-
-def scan_datamatrix(frame: np.ndarray) -> dict:
-    """
-    Reine DataMatrix-Auswertung eines zugeschnittenen DMX-Crops (zxing, pylibdmtx, RefImg, Rekonstruktion).
-
-    Returns:
-        dict mit status, text, confidence, method_detail, observed_grid.
-    """
-    if frame is None or frame.size == 0:
-        return dmx_blocked("Kein Bild")
-
-    t0 = time.time()
-    dmx_result = scan_datamatrix_pipeline(frame)
-    if dmx_result.get("status") == "decoded" and dmx_result.get("text"):
-        code = dmx_result["text"]
-        if is_valid_horden_code(code):
-            logger.info(f"[2CLASS-DMX] DataMatrix direkt erkannt: '{code}' ({_elapsed_ms(t0)}ms)")
-            dmx_result["confidence"] = 1.0
-            return dmx_result
-
-    ref_result = scan_reference_image_pipeline(frame)
-    if ref_result.get("status") == "matched" and ref_result.get("text"):
-        ref_text = ref_result["text"]
-        ref_conf = ref_result.get("confidence", 0.0)
-        if ref_conf >= 0.75 and is_valid_horden_code(ref_text):
-            logger.info(f"[2CLASS-DMX] RefImg Match: '{ref_text}' (Conf={ref_conf:.2f}, {_elapsed_ms(t0)}ms)")
-            if dmx_result.get("text"):
-                # Ein DMX-Ergebnis hat Vorrang vor dem Referenzbild
-                dmx_result["_ref_img_text"] = ref_text
-                dmx_result["_ref_img_conf"] = ref_conf
-                return dmx_result
-            return {"status": "matched_refimg", "text": ref_text, "confidence": ref_conf,
-                    "method_detail": "RefImg", "observed_grid": None}
-
-    # Blinde 4.000-Code-Rekonstruktion ist auf Crops unzuverlässig → Konfidenz auf 0.85 begrenzt
-    recon_result = try_reconstruct(frame, None, 0.0, None)
-    if recon_result is not None and recon_result.get("success"):
-        recon_conf = min(0.85, recon_result.get("confidence", 0.85))
-        logger.info(f"[2CLASS-DMX] Rekonstruktion: '{recon_result['result']}' (Conf={recon_conf:.2f}, {_elapsed_ms(t0)}ms)")
-        return {"status": "reconstructed", "text": recon_result["result"], "confidence": recon_conf,
-                "method_detail": recon_result.get("method", "Rekonstruiert"), "observed_grid": None}
-
-    logger.info(f"[2CLASS-DMX] Keine DataMatrix erkannt ({_elapsed_ms(t0)}ms)")
-    return dmx_result
-
 
 def scan_ocr(frame: np.ndarray, text_crop: bool = False, cancellation_check=None) -> dict:
     """
@@ -247,11 +256,27 @@ def scan_ocr(frame: np.ndarray, text_crop: bool = False, cancellation_check=None
 # --------------------------------------------------------------------------- #
 
 def _derive_neighbor_box(box) -> tuple[int, int, int, int]:
-    """Suchbereich für die fehlende Klasse: DataMatrix und Text liegen auf dem Etikett direkt nebeneinander."""
+    """Breiter Suchbereich für die fehlende Klasse: DataMatrix und Text liegen auf dem Etikett direkt nebeneinander."""
     x1, y1, x2, y2 = box
     w = x2 - x1
     h = y2 - y1
     return (max(0, x1 - int(w * 1.5)), max(0, y1 - int(h * 1.5)), x2 + int(w * 2.5), y2 + int(h * 2.5))
+
+
+# Lage der DataMatrix zur Klarschrift (YOLO-Boxen auf 1236 Benchmark-Bildern mit beiden Klassen, Front, Back und
+# ältere Aufnahmen): Code immer direkt über dem Text, quadratisch, Seite 1,11-1,34 × Textbreite bzw. 1,82-2,35 ×
+# Texthöhe, horizontal mittig (±0,09 Textbreiten); die Boxen überlappen um 0,23-0,41 Texthöhen.
+_DMX_SIDE_PER_TEXT_W = 1.23
+_DMX_SIDE_PER_TEXT_H = 2.10
+_DMX_TEXT_OVERLAP = 0.32
+
+
+def _dmx_box_from_text(box) -> tuple[int, int, int, int]:
+    """Erwartete DataMatrix-Box über einer Text-Box, so groß wie eine YOLO-DataMatrix-Box (mit Trainingsrand)."""
+    x1, y1, x2, y2 = box
+    side = (_DMX_SIDE_PER_TEXT_W * (x2 - x1) + _DMX_SIDE_PER_TEXT_H * (y2 - y1)) / 2
+    cx, bottom = (x1 + x2) / 2, y1 + _DMX_TEXT_OVERLAP * (y2 - y1)
+    return max(0, int(cx - side / 2)), max(0, int(bottom - side)), int(cx + side / 2), int(bottom)
 
 
 def select_label_detections(detections: list[dict]) -> tuple[dict | None, dict | None]:
@@ -274,29 +299,20 @@ def select_label_detections(detections: list[dict]) -> tuple[dict | None, dict |
         txt_det = {"cls": 1, "box": derived, "conf": dmx_det["conf"], "derived": True}
         logger.info(f"[2CLASS] Text-Box aus DataMatrix-Box abgeleitet: {derived}")
     elif txt_det is not None and dmx_det is None:
-        derived = _derive_neighbor_box(txt_det["box"])
+        derived = _dmx_box_from_text(txt_det["box"])
         dmx_det = {"cls": 0, "box": derived, "conf": txt_det["conf"], "derived": True}
         logger.info(f"[2CLASS] DataMatrix-Box aus Text-Box abgeleitet: {derived}")
     return dmx_det, txt_det
 
 
-def _scan_crops_parallel(dmx_crop: np.ndarray, txt_crop: np.ndarray, text_crop: bool = False,
-                         cancellation_check=None) -> tuple[dict, dict]:
-    """DataMatrix- (nur mit Legacy-Kaskade) und OCR-Auswertung der Crops parallel; Ausnahmen liefern Leer-Ergebnisse."""
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        dmx_future = executor.submit(scan_datamatrix, dmx_crop) if config.USE_LEGACY_DMX_CASCADE else None
-        ocr_future = executor.submit(scan_ocr, txt_crop, text_crop, cancellation_check)
-        try:
-            dmx_result = dmx_future.result() if dmx_future else dmx_blocked("Legacy-DMX-Kaskade deaktiviert")
-        except Exception as e:
-            logger.warning(f"[2CLASS] DataMatrix-Scan Fehler: {e}")
-            dmx_result = dmx_blocked("DMX Fehler")
-        try:
-            ocr_result = ocr_future.result()
-        except Exception as e:
-            logger.warning(f"[2CLASS] OCR-Scan Fehler: {e}")
-            ocr_result = ocr_failed()
-    return dmx_result, ocr_result
+def _scan_text_crop(txt_crop: np.ndarray, text_crop: bool = False, cancellation_check=None) -> dict:
+    """OCR-Auswertung des Text-Crops; eine Ausnahme liefert ein Leer-Ergebnis."""
+    try:
+        with timing.stage("ocr"):
+            return scan_ocr(txt_crop, text_crop, cancellation_check)
+    except Exception as e:
+        logger.warning(f"[2CLASS] OCR-Scan Fehler: {e}")
+        return ocr_failed()
 
 
 def _fullframe_fallback(result: dict, frame: np.ndarray, deadline: float | None = None,
@@ -391,7 +407,7 @@ def scan_2class(frame: np.ndarray, detections: list[dict], cancellation_check=No
     2-Klassen-Pipeline für YOLO-Detektionen (Klasse 0 = DataMatrix, Klasse 1 = Text).
 
     1. Schnelle DataMatrix-Stufen (scan_fast: zxing, Modul-Decoder) – ein Decode ist endgültig.
-    2. Text-Crop per OCR auswerten (optional Legacy-DMX-Kaskade) und fusionieren. Hat der Modul-Decoder den
+    2. Text-Crop per OCR auswerten und mit dem DataMatrix-Crop fusionieren. Hat der Modul-Decoder den
        Symbolrahmen gefunden, kommt der Text-Crop entzerrt aus dessen Geometrie; nennen OCR und Codebuch-Abgleich
        denselben Code, gilt er als verifiziert.
     3. Unverifizierte Ergebnisse per Gegenprobe mit scan() auf dem Gesamtbild absichern.
@@ -462,8 +478,7 @@ def scan_2class(frame: np.ndarray, detections: list[dict], cancellation_check=No
     logger.info(f"[2CLASS] Text-Crop: {txt_crop.shape[1]}x{txt_crop.shape[0]}")
 
     t_start = time.time()
-    dmx_result, ocr_result = _scan_crops_parallel(dmx_crop, txt_crop, text_crop=hint is not None,
-                                                  cancellation_check=cancellation_check)
+    ocr_result = _scan_text_crop(txt_crop, text_crop=hint is not None, cancellation_check=cancellation_check)
 
     if cancellation_check and cancellation_check():
         logger.info("[2CLASS] Scan während der Auswertung abgebrochen (neuer Trigger oder Zeitlimit).")
@@ -477,14 +492,7 @@ def scan_2class(frame: np.ndarray, detections: list[dict], cancellation_check=No
             logger.info(f"[2CLASS] {confirmed['method_detail']}: '{confirmed['result']}'.")
             return finish(confirmed, timing)
 
-    # Ein echter DMX-Decode im Crop (Reed-Solomon-geprüft) ist endgültig; OCR nur noch als Info.
-    crop_code = dmx_text_to_code(dmx_result.get("text")) if dmx_result.get("status") == "decoded" else None
-    if crop_code:
-        logger.info(f"[2CLASS] DataMatrix im Crop dekodiert: '{crop_code}' (OCR: '{ocr_result.get('text')}'). Endgültig.")
-        return finish(dmx_final_result(crop_code, dmx_result.get("method_detail", "DataMatrix dekodiert"),
-                                       ocr_result.get("text")), timing)
-
-    result = finish(merge_results(ocr_result, dmx_result, dmx_crop), timing)
+    result = finish(merge_results(ocr_result, dmx_crop), timing)
     logger.info(f"[2CLASS] Ergebnis: success={result['success']}, method={result['method']}, "
                 f"result='{result['result']}' ({timing['total_2class_ms']}ms)")
 
@@ -516,7 +524,8 @@ def _gamma_fallback(frame: np.ndarray, deadline: float | None = None, cancellati
             break
         if cancellation_check and cancellation_check():
             break
-        ocr_gamma = read_ocr_with_status(cv2.LUT(gray, gamma_lut(gamma)))
+        with timing.stage("ocr"):
+            ocr_gamma = read_ocr_with_status(cv2.LUT(gray, gamma_lut(gamma)))
         if ocr_gamma.get("status") == "ok" and ocr_gamma.get("text"):
             code = normalize_ocr_confusions(ocr_gamma["text"])
             conf = ocr_gamma.get("confidence", 0.0)
@@ -555,8 +564,8 @@ def _gamma_fallback(frame: np.ndarray, deadline: float | None = None, cancellati
 def scan(frame: np.ndarray, cancellation_check=None, try_dotpeen: bool = True, deadline: float | None = None,
          mandatory_ocr: bool = False) -> dict:
     """
-    Gesamtbild-Scan: schnelle DataMatrix-Stufen (scan_fast), danach OCR (optional Legacy-DMX-Kaskade und
-    Referenzbild-Abgleich) mit Fusion sowie Gamma-Fallback für dunkle Bilder im Zeitbudget.
+    Gesamtbild-Scan: schnelle DataMatrix-Stufen (scan_fast), danach OCR mit Fusion (Teillesungen per
+    Gitter-Abgleich ergänzt) sowie Gamma-Fallback für dunkle Bilder im Zeitbudget.
 
     Args:
         frame: Kamerabild oder Etikett-Ausschnitt (BGR oder Graustufen).
@@ -583,35 +592,18 @@ def scan(frame: np.ndarray, cancellation_check=None, try_dotpeen: bool = True, d
         if fast is not None:
             dot_ms = _elapsed_ms(t_dot)
             logger.info(f"[FAST-PATH] {fast['method_detail']}: '{fast['result']}' ({dot_ms}ms). Skippe OCR.")
-            fast["_internal_timing"] = {"ocr_ms": 0, "dmtx_ms": dot_ms, "refimg_ms": 0}
+            fast["_internal_timing"] = {"ocr_ms": 0, "dmtx_ms": dot_ms}
             return fast
-
-    t_dmx = time.time()
-    dmx_result = dmx_blocked("Legacy-DMX-Kaskade deaktiviert")
-    if config.USE_LEGACY_DMX_CASCADE and _time_left(deadline) > 0:
-        try:
-            dmx_result = scan_datamatrix_pipeline(frame)
-        except Exception as e:
-            logger.warning(f"DataMatrix Pipeline Exception: {e}")
-            dmx_result = dmx_blocked("DMX Pipeline Fehler")
-    dmx_ms = _elapsed_ms(t_dmx)
-
-    if dmx_result.get("status") == "decoded" and dmx_result.get("text") and is_valid_horden_code(dmx_result["text"]):
-        code = dmx_result["text"]
-        logger.info(f"[FAST-PATH] DataMatrix direkt erkannt '{code}'. Skippe OCR.")
-        result = scan_result(True, code, "Verifiziert", 1.0, dmtx=code, ocr=code, verified=True, partial=code)
-        result["_internal_timing"] = {"ocr_ms": 0, "dmtx_ms": dmx_ms, "refimg_ms": 0}
-        return result
 
     if cancellation_check and cancellation_check():
         return aborted_result()
 
-    # OCR und RefImg sequentiell (verhindert PyTorch/OpenCV-Multithreading-Crashes)
     t_ocr = time.time()
     ocr_result = ocr_failed()
     if mandatory_ocr or _time_left(deadline) > 0:
         try:
-            ocr_result = read_ocr_with_status(frame, cancellation_check=cancellation_check)
+            with timing.stage("ocr"):
+                ocr_result = read_ocr_with_status(frame, cancellation_check=cancellation_check)
         except Exception as e:
             logger.warning(f"OCR Fehler: {e}")
     else:
@@ -621,25 +613,15 @@ def scan(frame: np.ndarray, cancellation_check=None, try_dotpeen: bool = True, d
     if cancellation_check and cancellation_check():
         return aborted_result()
 
-    t_refimg = time.time()
-    ref_img_result = {"status": "blocked", "text": None, "confidence": 0.0, "method_detail": "RefImg deaktiviert"}
-    if config.USE_LEGACY_DMX_CASCADE and _time_left(deadline) > 0:
-        try:
-            ref_img_result = scan_reference_image_pipeline(frame)
-        except Exception as e:
-            logger.warning(f"RefImg Pipeline Fehler: {e}")
-            ref_img_result = {"status": "blocked", "text": None, "confidence": 0.0, "method_detail": "RefImg Fehler"}
-    refimg_ms = _elapsed_ms(t_refimg)
-
-    timing = {"ocr_ms": ocr_ms, "dmtx_ms": dmx_ms, "refimg_ms": refimg_ms}
-    result = merge_results(ocr_result, dmx_result, frame, ref_img_result)
-    result["_internal_timing"] = timing
+    internal_timing = {"ocr_ms": ocr_ms}
+    result = merge_results(ocr_result, frame)
+    result["_internal_timing"] = internal_timing
 
     if not result.get("success") and _time_left(deadline) > 0:
         gamma_result = _gamma_fallback(frame, deadline, cancellation_check)
         if gamma_result is not None:
             result = gamma_result
-            result["_internal_timing"] = timing
+            result["_internal_timing"] = internal_timing
 
     logger.info(f"Scan Ergebnis: success={result['success']}, method={result['method']}, result='{result['result']}'")
     return result

@@ -29,16 +29,6 @@ _EXPECTED_RIGHT = _EXPECTED_TOP.copy()
 _EXPECTED_RIGHT[DMTX_GRID_SIZE - 1] = 0
 
 
-def frame_pattern_ok(grid: np.ndarray, min_finder: int, min_timing: int) -> list[bool]:
-    """Prüft L-Finder (links, unten) und Timing-Muster (oben, rechts) eines 10x10-Gitters."""
-    return [
-        np.sum(grid[:, 0] == 0) >= min_finder,
-        np.sum(grid[DMTX_GRID_SIZE - 1, :] == 0) >= min_finder,
-        np.sum(grid[0, :] == _EXPECTED_TOP) >= min_timing,
-        np.sum(grid[:, DMTX_GRID_SIZE - 1] == _EXPECTED_RIGHT) >= min_timing,
-    ]
-
-
 # --------------------------------------------------------------------------- #
 #  Etikett- und Kandidatensuche                                                #
 # --------------------------------------------------------------------------- #

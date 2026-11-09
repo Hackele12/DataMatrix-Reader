@@ -16,6 +16,7 @@ app_debug.log
 
 # Local config files (contains camera settings, IP addresses, etc.)
 config*.json
+log_analyzer_settings.json
 
 # Local dataset and collected training images
 dataset/
@@ -61,5 +62,11 @@ ground_truth*.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Shortcuts contain absolute paths of one PC (setup.bat creates them)
+*.lnk
+
+# Notes with MAC/IP addresses of individual cameras
+Kamera bennen.txt
 
 

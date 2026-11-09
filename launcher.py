@@ -2,18 +2,19 @@
 r"""
 launcher.py — Startfenster von DataDetector: öffnet DataMatrixReader, Benchmark und Log Analyzer.
 
-Jedes Programm läuft als eigener Prozess weiter, auch wenn das Startfenster geschlossen wird.
-Nur der DataMatrixReader bekommt ein Konsolenfenster; darin läuft `launcher.py --watchdog vision_app.py`,
-das ihn nach einem Absturz neu startet. Benchmark und Log Analyzer laufen ohne Konsole
-(Ausgaben in benchmark_gui.log bzw. log_analyzer_app.log).
-Der Schalter „Beim Windows-Start automatisch starten“ trägt genau diesen Watchdog-Aufruf in den Autostart des
-Windows-Benutzers ein (Registry HKCU\...\Run), damit der DataMatrixReader nach jedem Neustart wieder läuft.
+Jedes Programm läuft ohne Konsolenfenster als eigener Prozess weiter, auch wenn das Startfenster geschlossen wird;
+Ausgaben stehen in vision_app.log, benchmark_gui.log bzw. log_analyzer_app.log.
+Den DataMatrixReader startet `launcher.py --watchdog vision_app.py`, das ihn nach einem Absturz neu startet.
+Der Schalter „Beim Windows-Start automatisch starten“ trägt genau diesen Watchdog-Aufruf mit pythonw.exe (ohne
+Konsolenfenster) in den Autostart des Windows-Benutzers ein (Registry HKCU\...\Run), damit der DataMatrixReader
+nach jedem Neustart wieder läuft.
 """
 
 import ctypes
 import os
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from dataclasses import dataclass
@@ -23,7 +24,12 @@ import customtkinter as ctk
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PYTHON_EXE = os.path.join(os.path.dirname(sys.executable), "python.exe")
+PYTHONW_EXE = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")  # Windows-Programm: öffnet keine Konsole
 RESTART_DELAY_S = 3
+FAST_CRASH_S = 60            # Absturz so kurz nach dem Start = Startfehler
+CRASH_NOTICE_AFTER = 3       # nach so vielen Startfehlern in Folge ein Hinweisfenster (der Watchdog startet weiter neu)
+WATCHDOG_LOG_MAX_BYTES = 5 * 1024 * 1024  # größere Log-Datei beginnt beim nächsten Watchdog-Start von vorn
+HIDDEN_ENV = "DATADETECTOR_WATCHDOG_HIDDEN"  # gesetzt im versteckt neu gestarteten Watchdog
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 AUTOSTART_NAME = "DataDetector DataMatrixReader"
@@ -46,7 +52,7 @@ class Program:
     title: str
     description: str
     script: str
-    console: bool  # eigenes Konsolenfenster mit Watchdog (Neustart nach Absturz)
+    watchdog: bool  # läuft unter dem Watchdog (Neustart nach Absturz)
 
     @property
     def log_file(self) -> str:
@@ -61,31 +67,57 @@ PROGRAMS = (
 
 
 def run_watchdog(script: str) -> int:
-    """Konsolen-Modus: startet `script` und nach einem Absturz neu; normales Schließen (Exit-Code 0) beendet."""
-    program = next(p for p in PROGRAMS if p.console and p.script == script)
-    ctypes.windll.kernel32.SetConsoleTitleW(f"{program.title} - Konsole")
-    while True:
-        print("=" * 60)
-        print(f" {program.title} - {time.strftime('%d.%m.%Y %H:%M:%S')}")
-        print(f" Dieses Fenster schliessen = {program.title} beenden")
-        print(" (c) 2026 Alexandros Kremidas")
-        print("=" * 60, flush=True)
-        try:
-            exit_code = subprocess.call([sys.executable, script], cwd=APP_DIR)
+    """Startet `script` ohne Konsolenfenster und nach einem Absturz neu; normales Schließen (Exit-Code 0) beendet."""
+    program = next(p for p in PROGRAMS if p.watchdog and p.script == script)
+    if ctypes.windll.kernel32.GetConsoleWindow() and not os.environ.get(HIDDEN_ENV):
+        # mit Konsolenfenster gestartet (Autostart-Eintrag bis v29, Terminal): versteckt neu starten
+        subprocess.Popen([PYTHON_EXE, os.path.abspath(__file__), "--watchdog", script], cwd=APP_DIR,
+                         env=dict(os.environ, **{HIDDEN_ENV: "1"}), creationflags=subprocess.CREATE_NO_WINDOW)
+        return 0
+    log_path = program.log_file
+    keep = os.path.isfile(log_path) and os.path.getsize(log_path) < WATCHDOG_LOG_MAX_BYTES
+    try:
+        log = open(log_path, "a" if keep else "w", encoding="utf-8")
+    except OSError:  # Log-Datei gesperrt: der Reader muss trotzdem starten
+        log = open(os.devnull, "w", encoding="utf-8")
+    fast_crashes = 0
+    with log:
+        while True:
+            log.write(f"{'=' * 60}\n {program.title} - {time.strftime('%d.%m.%Y %H:%M:%S')}\n"
+                      f" (c) 2026 Alexandros Kremidas\n{'=' * 60}\n")
+            log.flush()
+            started = time.monotonic()
+            exit_code = subprocess.call(
+                [PYTHON_EXE, script], cwd=APP_DIR,
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),  # Umlaute/Emojis in der Log-Datei statt Encoding-Fehler
+                stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
             if exit_code == 0:
                 return 0
-            print(f"\n[WATCHDOG] {program.title} wurde unerwartet beendet (Exit Code {exit_code}). "
-                  f"Neustart in {RESTART_DELAY_S} Sekunden ...\n", flush=True)
+            log.write(f"\n[WATCHDOG] {program.title} wurde unerwartet beendet (Exit Code {exit_code}). "
+                      f"Neustart in {RESTART_DELAY_S} Sekunden ...\n\n")
+            log.flush()
+            fast_crashes = fast_crashes + 1 if time.monotonic() - started < FAST_CRASH_S else 0
+            if fast_crashes == CRASH_NOTICE_AFTER:
+                _show_crash_notice(program, exit_code)
             time.sleep(RESTART_DELAY_S)
-        except KeyboardInterrupt:
-            return 0
+
+
+def _show_crash_notice(program: Program, exit_code: int):
+    """Ohne Konsolenfenster sähe sonst niemand, dass der Start scheitert; der Watchdog läuft dabei weiter."""
+    text = (f"{program.title} stürzt beim Start wiederholt ab (Exit Code {exit_code}) und wird alle "
+            f"{RESTART_DELAY_S} Sekunden neu gestartet.\n\nDetails stehen in {os.path.basename(program.log_file)} "
+            f"und app_debug.log im Programmordner:\n{APP_DIR}")
+    flags = 0x10 | 0x10000 | 0x40000  # MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST
+    threading.Thread(target=ctypes.windll.user32.MessageBoxW, args=(None, text, "DataDetector", flags),
+                     daemon=True).start()
 
 
 def launch(program: Program) -> subprocess.Popen:
-    if program.console:
+    if program.watchdog:  # der Watchdog schreibt selbst in die Log-Datei (auch beim Windows-Autostart)
         return subprocess.Popen(
             [PYTHON_EXE, os.path.abspath(__file__), "--watchdog", program.script],
-            cwd=APP_DIR, creationflags=subprocess.CREATE_NEW_CONSOLE,
+            cwd=APP_DIR, creationflags=subprocess.CREATE_NO_WINDOW,
         )
     with open(program.log_file, "w", encoding="utf-8") as log:
         return subprocess.Popen(
@@ -103,8 +135,8 @@ def _tail(path: str, lines: int = 15) -> str:
         return ""
 
 
-def _autostart_command() -> str:
-    return f'"{PYTHON_EXE}" "{os.path.abspath(__file__)}" --watchdog vision_app.py'
+def _autostart_command(python_exe: str = PYTHONW_EXE) -> str:
+    return f'"{python_exe}" "{os.path.abspath(__file__)}" --watchdog vision_app.py'
 
 
 def autostart_enabled() -> bool:
@@ -114,7 +146,9 @@ def autostart_enabled() -> bool:
             command = winreg.QueryValueEx(key, AUTOSTART_NAME)[0]
     except OSError:
         return False
-    if os.path.normcase(str(command)) != os.path.normcase(_autostart_command()):
+    # bis v29 mit python.exe eingetragen (öffnet ein Konsolenfenster), das Startfenster stellt ihn um
+    own = {os.path.normcase(_autostart_command(exe)) for exe in (PYTHONW_EXE, PYTHON_EXE)}
+    if os.path.normcase(str(command)) not in own:
         return False  # Eintrag einer anderen Installation
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY) as key:
@@ -173,13 +207,13 @@ class LauncherApp(ctk.CTk):
             button.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(14, 6))
             ctk.CTkLabel(
                 card, text=program.description, font=ctk.CTkFont(size=11), text_color=TXT_MID, anchor="w"
-            ).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 4 if program.console else 10))
+            ).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 4 if program.watchdog else 10))
             status = ctk.CTkLabel(
                 card, text="", font=ctk.CTkFont(size=11, weight="bold"), text_color=SUCCESS, anchor="e"
             )
             status.grid(row=1, column=1, sticky="e", padx=16, pady=(0, 10))
             self._widgets[program.script] = (button, status)
-            if program.console:
+            if program.watchdog:
                 self._autostart_switch = ctk.CTkSwitch(
                     card, text="Beim Windows-Start automatisch starten", font=ctk.CTkFont(size=11),
                     text_color=TXT_MID, command=self._on_autostart_toggled
@@ -187,6 +221,10 @@ class LauncherApp(ctk.CTk):
                 self._autostart_switch.grid(row=2, column=0, columnspan=2, sticky="w", padx=16, pady=(0, 12))
                 if autostart_enabled():
                     self._autostart_switch.select()
+                    try:
+                        set_autostart(True)  # Eintrag bis v29 (python.exe) auf pythonw.exe umstellen
+                    except OSError:
+                        pass
 
         ctk.CTkLabel(
             self, text="Geöffnete Programme laufen weiter, auch wenn dieses Fenster geschlossen wird.",
@@ -228,7 +266,7 @@ class LauncherApp(ctk.CTk):
                 continue
             del self._processes[program.script]
             self._set_running(program, False)
-            if process.returncode != 0 and not program.console:
+            if process.returncode != 0 and not program.watchdog:
                 messagebox.showerror(
                     "DataDetector",
                     f"{program.title} wurde mit einem Fehler beendet (Code {process.returncode}).\n\n"

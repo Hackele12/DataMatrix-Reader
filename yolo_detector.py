@@ -54,13 +54,29 @@ def extract_detections(result, min_conf: float | None = None) -> list[dict]:
     return detections
 
 
-def has_label_presence(boxes, dmx_min_conf: float = 0.70, txt_min_conf: float = 0.35) -> bool:
-    """Auto-Scan-Auslöser: mindestens eine sichere DataMatrix- (Klasse 0) oder Text-Detektion (Klasse 1)."""
-    if boxes is None or len(boxes) == 0:
-        return False
-    for b in boxes:
-        cls_id = int(b.cls[0].cpu().item() if hasattr(b.cls[0], 'cpu') else b.cls[0])
-        conf = float(b.conf[0].cpu().item() if hasattr(b.conf[0], 'cpu') else b.conf[0])
-        if (cls_id == 0 and conf >= dmx_min_conf) or (cls_id == 1 and conf >= txt_min_conf):
-            return True
-    return False
+def box_overlap(a, b) -> float:
+    """Schnittfläche zweier Boxen (x1, y1, x2, y2) relativ zur kleineren: 0 = getrennt, 1 = eine in der anderen."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    return w * h / min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+
+
+def label_regions(detections: list[dict], dmx_min_conf: float = 0.70, txt_min_conf: float = 0.35) -> list[tuple]:
+    """
+    Etiketten für den Auto-Scan: jede sichere DataMatrix- (Klasse 0) oder Text-Detektion (Klasse 1) samt aller
+    Detektionen, die sie überlappen (Code und Klarschrift eines Etiketts) → Hüllboxen (x1, y1, x2, y2),
+    sicherste zuerst.
+    """
+    min_conf = {0: dmx_min_conf, 1: txt_min_conf}
+    regions = []
+    for sure in sorted(detections, key=lambda d: -d["conf"]):
+        if sure["conf"] < min_conf.get(sure["cls"], float("inf")):
+            continue
+        if any(box_overlap(sure["box"], region) > 0 for region in regions):
+            continue
+        boxes = [d["box"] for d in detections if box_overlap(d["box"], sure["box"]) > 0]
+        regions.append((min(b[0] for b in boxes), min(b[1] for b in boxes),
+                        max(b[2] for b in boxes), max(b[3] for b in boxes)))
+    return regions

@@ -50,13 +50,6 @@ def percentile_stretch(gray: np.ndarray, low: float, high: float) -> np.ndarray:
     return gray
 
 
-def preprocess_tophat(image: np.ndarray) -> np.ndarray:
-    """Entfernt Spiegelungen und Glanzstellen auf Metall- und Plastiketiketten per Top-Hat-Filter."""
-    gray = to_gray(image)
-    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, rect_kernel(15))
-    return sharpen(cv2.addWeighted(gray, 1.0, tophat, 1.5, 0))
-
-
 def preprocess_faded_contrast(image: np.ndarray) -> np.ndarray:
     """Für verbleichte, kontrastarme Codes: Perzentil-Stretching (2-98 %) + TopHat/BlackHat-Boost."""
     stretched = percentile_stretch(to_gray(image), 2, 98)

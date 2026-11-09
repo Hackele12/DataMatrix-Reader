@@ -7,9 +7,6 @@ import sys
 
 # --- Feature-Schalter (zur Laufzeit über scanner.config.<NAME> änderbar) ---
 
-# zxing-cpp Vorverarbeitungs-Kaskade vor dem pylibdmtx-Fallback in dmx_decoder.read_datamatrix().
-USE_ZXING_FASTPATH = True
-
 # PACC-Char-Classifier: überkonfident und meist falsch (Benchmark 57/172) → erst nach Neutraining wieder aktivieren.
 USE_PACC = False
 
@@ -26,9 +23,10 @@ SOFT_MIN_NCC = 0.70
 SOFT_MIN_MARGIN = 0.20
 SOFT_MIN_FRAME_T = 3.0
 
-# Alte DataMatrix-Kaskade (pylibdmtx, Gitter-Sampling, Referenzbild-Abgleich) nach den schnellen Stufen.
-# Im Benchmark ohne eigenen Treffer, kostet bei unlesbaren Codes aber mehrere Sekunden.
-USE_LEGACY_DMX_CASCADE = False
+# Unscharfe Symbole unter den Soft-Schwellen: Codebuch mit Unschärfemodell nennt Kandidaten, die Klarschrift
+# (EasyOCR-Erkenner bewertet nur diese Kandidaten) muss den besten bestätigen. Ergebnis als Modulabgleich, als
+# Verifiziert nur, wenn die freie Lesung der Klarschriftzeile genau dieser Code ist.
+USE_TEXT_CONFIRMATION = True
 
 # Zeitbudget eines Scans: schnelle DMX-Stufen laufen immer, danach starten optionale Stufen
 # (Gesamtbild-Fallback, Gamma-OCR) nur noch, solange Budget übrig ist. Die OCR-Gegenprobe läuft immer.
@@ -44,5 +42,5 @@ HORDEN_PATTERN = re.compile(r"^[ABPW][0-9]{3}$")
 # Projektordner (Elternordner des Pakets); enthält models/ mit den ONNX-Modellen.
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Anwendungsordner für Laufzeitdaten (EasyOCR-Modelle, generated_codes/); bei PyInstaller der EXE-Ordner.
+# Anwendungsordner für Laufzeitdaten (EasyOCR-Modelle); bei PyInstaller der EXE-Ordner.
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else PROJECT_DIR
