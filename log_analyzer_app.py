@@ -9,6 +9,7 @@ Der Reiter „Tray Statistics“ zeigt die Scans je Horde. Fehlschläge enthalte
 Horde, sobald sie im Log-Explorer manuell zugeordnet sind (horde_assignments.json im Log-Verzeichnis).
 Im Anlagen-Ordner (z.B. U:\\WET-APS) sind die Logs aller Anlagen geladen: die Seitenleiste zeigt jede Anlage mit
 ihren Kameras zum Aufklappen; die Logs der gewählten Anlage werden zuerst gelesen, die der übrigen danach in Schritten.
+Beim Wechsel der Auswahl erscheinen die schon gelesenen Logs sofort; das Einlesen für die vorige Auswahl bricht ab.
 Auch ein Ordner darüber (z.B. U:\\) geht: die Anlagen-Ordner darin werden gesucht und als eigene Ebene angezeigt.
 """
 
@@ -82,7 +83,8 @@ HORDE_PATTERN = re.compile(r"^[ABPW][0-9]{3}$")  # wie scanner.config.HORDEN_PAT
 POLL_MS = 2000
 PAGE_SIZE = 500
 SLOW_SCAN_MS = 2000         # wie das Flag SLOW_SCAN des ScanLoggers
-CHART_INTERVAL_S = 2.0      # Diagramme höchstens alle 2 s neu zeichnen
+CHART_INTERVAL_S = 2.0      # Diagramme höchstens alle 2 s neu zeichnen (außer nach einer neuen Auswahl)
+MIN_BAR_PT = 9              # anklickbare Balken mindestens so lang zeichnen (≈ 12 Pixel), auch bei 1 Scan
 DISK_INTERVAL_S = 30.0
 DETAIL_IMAGE_SIZE = (340, 190)
 DIALOG_IMAGE_SIZE = (520, 390)  # Bild beim Zuordnen: groß genug, um die Horden-ID auf dem Etikett zu lesen
@@ -532,6 +534,12 @@ class View:
         """Aufbewahrungsdauer der Bilder der gewählten Anlage bzw. des Log-Verzeichnisses."""
         return self.retention_of(self.params[1])
 
+    @property
+    def selection_pending(self) -> bool:
+        """Logs der Auswahl werden noch gelesen (bei allen bzw. ohne Anlage: die Logs irgendeiner Anlage)."""
+        prefix = _selection_prefix(self.params[1])
+        return any(prefix is None or f"{plant}/".startswith(prefix) for plant in self.pending)
+
     def retention_of(self, source: str) -> int:
         return self.retention.get(_unit_of(source), DEFAULT_IMAGE_RETENTION_DAYS)
 
@@ -702,14 +710,19 @@ class LogStore:
         self.plants = [plant for plants in groups.values() for plant in plants]
         return True
 
-    def _discover(self, progress=None) -> dict[str, str]:
-        """JSONL-Dateien → Quelle; im Anlagen-Ordner sind alle Unterordner Anlagen (wie im Reader)."""
+    def _discover(self, progress=None, cancelled=lambda: False) -> dict[str, str] | None:
+        """JSONL-Dateien → Quelle; im Anlagen-Ordner sind alle Unterordner Anlagen (wie im Reader).
+        None: abgebrochen (cancelled), Dateien und Quellen bleiben beim letzten Stand."""
         if self.plants_mode:
             if time.monotonic() >= self._next_search:
                 self._search(progress)
             if not self._list_plants():  # Netzlaufwerk kurz weg: letzter Stand gilt
                 return self._files
-            found = [self._discover_dir(self.dir_of(plant), f"{plant}/") for plant in self.plants]
+            found = []
+            for plant in self.plants:  # je Anlage Zugriffe aufs Netzlaufwerk: dazwischen abbrechen
+                if cancelled():
+                    return None
+                found.append(self._discover_dir(self.dir_of(plant), f"{plant}/"))
         else:
             found = [self._discover_dir(self.log_dir, self.prefix)]
         self._files = {path: source for files, _sources in found for path, source in files.items()}
@@ -747,17 +760,22 @@ class LogStore:
                 continue
         return files, sources
 
-    def refresh(self, progress=None, priority: str | None = None, step_s: float = LOAD_STEP_S) -> bool:
+    def refresh(self, progress=None, priority: str | None = None, step_s: float = LOAD_STEP_S,
+                cancelled=lambda: False) -> bool:
         """
         Liest neue und geänderte Dateien ein → True, wenn sich Datensätze oder Quellen geändert haben.
         Im Anlagen-Ordner werden die Logs der Quellen, die mit `priority` beginnen (gewählte Anlage bzw. gewählter
         Anlagen-Ordner, siehe _selection_prefix), vollständig gelesen, die der übrigen Anlagen höchstens step_s lang;
-        den Rest (self.pending) liest der nächste Aufruf weiter.
+        den Rest (self.pending) liest der nächste Aufruf weiter. Wird cancelled() wahr (andere Auswahl gewünscht),
+        endet es vorzeitig → False; der nächste Aufruf liest weiter und meldet die bis dahin gelesenen Änderungen.
         """
         old = (self.sources, self.plants)
-        files = self._discover(progress)
+        files = self._discover(progress, cancelled)
         changed = self._dirty or (self.sources, self.plants) != old
         self._dirty = False
+        if files is None:
+            self._dirty = changed
+            return False
         for path in list(self._read_until):
             if path not in files:
                 del self._read_until[path]
@@ -766,6 +784,9 @@ class LogStore:
 
         work, sizes = [], {}
         for path, source in files.items():
+            if cancelled():
+                self._dirty = changed
+                return False
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -790,6 +811,9 @@ class LogStore:
         deadline = None
         pending = set()
         for path, source, start, size in work:
+            if cancelled():
+                self._dirty = changed  # self.records führt der nächste Aufruf zusammen
+                return False
             background = self.plants_mode and not selected(source)
             if background:
                 if deadline is None:
@@ -801,7 +825,8 @@ class LogStore:
             def report(done_in_file, base=read_bytes):
                 if progress is not None:
                     progress(min(1.0, (base + done_in_file) / total_bytes))
-            new_records, complete = self._read(path, source, start, report, deadline if background else None)
+            new_records, complete = self._read(path, source, start, report, deadline if background else None,
+                                               cancelled)
             if not complete:
                 pending.add(_plant_of(source))
             read_bytes += size - start
@@ -813,15 +838,19 @@ class LogStore:
         self.bytes_read = sum(min(self._read_until.get(p, 0), s) for p, s in sizes.items())
         self.loaded = self.bytes_read / (self.bytes_total or 1)
 
+        if changed and cancelled():  # zusammenführen erst beim nächsten Aufruf: die neue Auswahl hat Vorrang
+            self._dirty = True
+            return False
         if changed:
             merged = [record for records in self._by_file.values() for record in records]
             merged.sort(key=lambda r: r.epoch, reverse=True)
             self.records = merged
         return changed
 
-    def _read(self, path: str, source: str, start: int, report,
-              deadline: float | None = None) -> tuple[list[ScanRecord], bool]:
-        """→ (neue Datensätze, bis zum Ende gelesen); nach deadline (time.monotonic) endet es an einer Zeilengrenze."""
+    def _read(self, path: str, source: str, start: int, report, deadline: float | None = None,
+              cancelled=lambda: False) -> tuple[list[ScanRecord], bool]:
+        """→ (neue Datensätze, bis zum Ende gelesen); nach deadline (time.monotonic) bzw. sobald cancelled() wahr ist,
+        endet es an einer Zeilengrenze."""
         records = []
         offset = start
         label = self.label(source)
@@ -841,8 +870,8 @@ class LogStore:
                     if offset >= next_report:
                         report(offset - start)
                         next_report = offset + 4 * 2**20
-                    if deadline is not None and offset >= next_check:
-                        if time.monotonic() >= deadline:
+                    if offset >= next_check:
+                        if (deadline is not None and time.monotonic() >= deadline) or cancelled():
                             complete = False
                             break
                         next_check = offset + 2**18
@@ -967,34 +996,42 @@ class LogStore:
 
 
 def _trend(records: list[ScanRecord], range_key: str, start: float | None, now: float) -> Trend | None:
-    """Erfolge/Fehler pro Stunde, Tag oder Woche (je nach Zeitspanne), lückenlos bis jetzt."""
+    """Erfolge/Fehler pro Stunde, Tag oder Woche (je nach Zeitspanne), lückenlos bis jetzt. Tage und Wochen beginnen
+    um 0 Uhr Ortszeit, auch über die Zeitumstellung hinweg (Tage mit 23 bzw. 25 Stunden)."""
     oldest = next((r.epoch for r in reversed(records) if r.epoch > 0), None)
     if oldest is None:
         return None
     first = start if start is not None else oldest
     span = now - first
-    if range_key == "Heute" or span <= 2 * 86400:
-        step, fmt, unit = 3600, "%H:00", "pro Stunde"
-    elif span <= 120 * 86400:
-        step, fmt, unit = 86400, "%d.%m.", "pro Tag"
-    else:
-        step, fmt, unit = 7 * 86400, "KW %V", "pro Woche"
     begin = datetime.fromtimestamp(first)
-    begin = begin.replace(minute=0, second=0, microsecond=0) if step == 3600 else \
-        begin.replace(hour=0, minute=0, second=0, microsecond=0)
-    if step == 7 * 86400:
-        begin -= timedelta(days=begin.weekday())
-    base = begin.timestamp()
-    count = min(int((now - base) // step) + 1, 1000)
-    ok, fail = [0] * count, [0] * count
+    edges, labels = [], []  # Beginn und Beschriftung der Balken
+    if range_key == "Heute" or span <= 2 * 86400:
+        unit = "pro Stunde"
+        edge = begin.replace(minute=0, second=0, microsecond=0).timestamp()
+        while edge <= now:  # Stunden sind immer 3600 s lang; die Beschriftung folgt der Zeitumstellung
+            edges.append(edge)
+            labels.append(datetime.fromtimestamp(edge).strftime("%H:00"))
+            edge += 3600
+    else:
+        weekly = span > 120 * 86400
+        unit, fmt, days = ("pro Woche", "KW %V", 7) if weekly else ("pro Tag", "%d.%m.", 1)
+        day = begin.date() - timedelta(days=begin.weekday() if weekly else 0)
+        while (edge := datetime.combine(day, datetime.min.time()).timestamp()) <= now:
+            edges.append(edge)
+            labels.append(day.strftime(fmt))
+            day += timedelta(days=days)
+    if not edges:  # nur Scans mit Zeitstempel in der Zukunft
+        return None
+    end = edge  # Ende des letzten Balkens
+    edges, labels = edges[-1000:], labels[-1000:]
+    ok, fail = [0] * len(edges), [0] * len(edges)
     for record in records:
-        index = int((record.epoch - base) // step)
-        if 0 <= index < count:
+        index = bisect.bisect_right(edges, record.epoch) - 1
+        if index >= 0 and record.epoch < end:
             if record.success:
                 ok[index] += 1
             else:
                 fail[index] += 1
-    labels = [datetime.fromtimestamp(base + i * step).strftime(fmt) for i in range(count)]
     return Trend(labels, ok, fail, unit)
 
 
@@ -1197,11 +1234,17 @@ class LogService:
         self._assignment_files: dict[str, tuple] = {}
         self.retention: dict[str, int] = {}  # Log-Verzeichnis (_unit_of) → Aufbewahrungsdauer der Bilder
         self._merged: tuple[tuple, list] = ((), [])  # (Datensatzlisten der Log-Ordner, zusammengeführt)
+        self._changed = False  # eingelesene Änderungen, die noch keine Ansicht zeigt (Einlesen abgebrochen)
 
-    def refresh(self, params: tuple, progress) -> tuple[View | None, list | None, bool]:
-        """→ (neue Ansicht oder None, Laufwerksbelegung oder None, Logs weiterer Anlagen noch zu lesen).
-        params[0]: gewählte Log-Ordner; neue werden geöffnet, nicht mehr gewählte verworfen."""
+    def refresh(self, params: tuple, progress, cancelled=lambda: False) -> tuple[View | None, list | None, bool]:
+        """→ (neue Ansicht oder None, Laufwerksbelegung oder None, gleich erneut aufrufen: Logs weiterer Anlagen noch
+        zu lesen bzw. Ansicht nur aus den geladenen Logs).
+        params[0]: gewählte Log-Ordner; neue werden geöffnet, nicht mehr gewählte verworfen. Nach einer neuen Auswahl
+        bzw. einem neuen Zeitraum kommt die Ansicht sofort aus den geladenen Logs, ohne Zugriff aufs Netzlaufwerk.
+        Wird cancelled() wahr (inzwischen andere Auswahl gewünscht), endet das Einlesen vorzeitig ohne Ansicht."""
         started = time.perf_counter()
+        if cancelled():
+            return None, None, False
         dirs, source, _range_key = params
         removed = [entry for entry in self.stores if entry not in dirs]
         for entry in removed:
@@ -1225,27 +1268,34 @@ class LogService:
             self._params = None
             self._disk_checked = -DISK_INTERVAL_S
         stores = [self.stores[entry] for entry in dirs if entry in self.stores]
+        if self._params is not None and params != self._params:
+            return self._build_view(stores, params, started), None, True
         was_loading = any(store.pending for store in stores)
-        changed = False
         for entry in dirs:
             if entry in self.stores:
                 step = FIRST_LOAD_STEP_S if entry in opened else LOAD_STEP_S
-                changed = self.stores[entry].refresh(progress, _selection_prefix(source), step) or changed
-        changed = self._reload_assignments() or changed
+                self._changed = self.stores[entry].refresh(
+                    progress, _selection_prefix(source), step, cancelled) or self._changed
+                if cancelled():
+                    return None, None, False
+        self._changed = self._reload_assignments() or self._changed
         disk = None
         if time.monotonic() - self._disk_checked >= DISK_INTERVAL_S or self.retention.keys() != self._log_dirs().keys():
             self._disk_checked = time.monotonic()
             disk = _disk_usages([store.log_dir for store in stores])
-            changed = self._reload_retention() or changed  # auch von einem anderen Rechner geändert
+            self._changed = self._reload_retention() or self._changed  # auch von einem anderen Rechner geändert
         loading = any(store.pending for store in stores)
         view = None
-        if changed or loading or was_loading or params != self._params:
-            self._params = params
-            roots = [Root(entry, self.stores[entry].log_dir, plants_mode=self.stores[entry].plants_mode)
-                     if entry in self.stores else Root(entry, error=self.errors.get(entry, "")) for entry in dirs]
-            view = build_view(stores, self._records(stores), params, time.perf_counter() - started,
-                              self._assignments, self.retention, roots)
+        if (self._changed or loading or was_loading or params != self._params) and not cancelled():
+            view = self._build_view(stores, params, started)
         return view, disk, loading
+
+    def _build_view(self, stores: list[LogStore], params: tuple, started: float) -> View:
+        self._params, self._changed = params, False
+        roots = [Root(entry, self.stores[entry].log_dir, plants_mode=self.stores[entry].plants_mode)
+                 if entry in self.stores else Root(entry, error=self.errors.get(entry, "")) for entry in params[0]]
+        return build_view(stores, self._records(stores), params, time.perf_counter() - started,
+                          self._assignments, self.retention, roots)
 
     def _records(self, stores: list[LogStore]) -> list[ScanRecord]:
         """Datensätze aller Log-Ordner, neueste zuerst (nur neu zusammengeführt, wenn sich einer geändert hat)."""
@@ -1349,6 +1399,7 @@ class LogService:
             if mine:
                 counts = store.delete(mine)
                 removed, images = removed + counts[0], images + counts[1]
+        self._params = None  # nächster refresh() liest neu ein, auch bei neuer Auswahl (nicht aus dem Speicher)
         return removed, images
 
     def export(self, records: list[ScanRecord], path: str) -> tuple[int, str]:
@@ -1716,6 +1767,7 @@ class LogAnalyzerApp(ctk.CTk):
         self._tasks: queue.Queue = queue.Queue()
         self._results: queue.Queue = queue.Queue()
         self._service = LogService()
+        self._wanted: tuple | None = None  # zuletzt angeforderte Ansicht: das Einlesen für eine ältere bricht ab
         threading.Thread(target=self._worker_loop, daemon=True).start()
 
         self._view: View | None = None
@@ -1746,6 +1798,8 @@ class LogAnalyzerApp(ctk.CTk):
 
         # Dashboard
         self._charts_dirty = True
+        self._charts_urgent = False  # sofort zeichnen statt erst nach CHART_INTERVAL_S (neue Auswahl)
+        self._charts_shown = None    # gezeichnete Daten: unverändert → nicht neu zeichnen
         self._chart_job = None
         self._last_chart_draw = 0.0
         self._chart_background = None
@@ -1785,7 +1839,8 @@ class LogAnalyzerApp(ctk.CTk):
             kind, payload = self._tasks.get()
             try:
                 if kind == "refresh":
-                    result = self._service.refresh(payload, lambda p: self._results.put(("progress", p)))
+                    result = self._service.refresh(payload, lambda p: self._results.put(("progress", p)),
+                                                   lambda: self._wanted != payload)
                 elif kind == "delete":
                     result = self._service.delete(payload)
                 elif kind == "assign":
@@ -1814,11 +1869,12 @@ class LogAnalyzerApp(ctk.CTk):
         return tuple(self._log_dirs), self._source, self._range
 
     def _request_refresh(self):
+        self._wanted = self._refresh_params()  # beendet das Einlesen für eine andere Auswahl (schnelles Umschalten)
         if self._refresh_pending:
             self._refresh_again = True
             return
         self._refresh_pending = True
-        self._tasks.put(("refresh", self._refresh_params()))
+        self._tasks.put(("refresh", self._wanted))
 
     def _poll(self):
         if self._live:
@@ -1840,7 +1896,7 @@ class LogAnalyzerApp(ctk.CTk):
 
     def _on_refresh(self, result: tuple):
         self._refresh_pending = False
-        view, disk, loading = result
+        view, disk, again = result
         if disk is not None:
             color = DANGER if any(used > 70 for _d, used, _f in disk) else (
                 WARN if any(used > 50 for _d, used, _f in disk) else TXT_MID)
@@ -1852,7 +1908,9 @@ class LogAnalyzerApp(ctk.CTk):
             self.disk_label.configure(text=text, text_color=color)
         if view is not None and view.params == self._refresh_params():
             self._apply_view(view)
-        if self._refresh_again or loading:  # loading: Logs weiterer Anlagen gleich weiterlesen, auch ohne Live-Update
+        # again: Logs weiterer Anlagen gleich weiterlesen bzw. nach der Ansicht aus den geladenen Logs neue Zeilen
+        # lesen, auch ohne Live-Update
+        if self._refresh_again or again:
             self._refresh_again = False
             self._request_refresh()
 
@@ -1871,6 +1929,10 @@ class LogAnalyzerApp(ctk.CTk):
             messagebox.showerror(action, f"{action} fehlgeschlagen:\n{error}")
 
     def _apply_view(self, view: View):
+        old = self._view
+        # Neue Auswahl, neuer Zeitraum oder die Logs der Auswahl sind fertig gelesen: Diagramme sofort zeichnen
+        if old is None or view.params != old.params or (old.selection_pending and not view.selection_pending):
+            self._charts_urgent = True
         self._view = view
         if self._source not in {key for key, _parents in view.rows}:
             self._source = ALL_SOURCES  # Kamera, Anlage oder Log-Ordner gibt es nicht mehr
@@ -2600,17 +2662,27 @@ class LogAnalyzerApp(ctk.CTk):
 
     def _schedule_charts(self):
         if self._chart_job is not None:
-            return
-        wait = max(0.0, CHART_INTERVAL_S - (time.monotonic() - self._last_chart_draw))
+            if not self._charts_urgent:
+                return
+            self.after_cancel(self._chart_job)
+        wait = 0.0 if self._charts_urgent else max(0.0, CHART_INTERVAL_S - (time.monotonic() - self._last_chart_draw))
         self._chart_job = self.after(int(wait * 1000), self._draw_charts)
 
     def _draw_charts(self):
         self._chart_job = None
         if self.tabview.get() != "Dashboard":
             return
-        self._last_chart_draw = time.monotonic()
-        self._charts_dirty = False
+        self._charts_dirty = self._charts_urgent = False
         stats = self._view.stats if self._view else Stats()
+        # Unverändert (z.B. Live-Update oder Logs anderer Anlagen gelesen): nicht neu zeichnen, das blockiert sonst
+        # die Oberfläche; mit der Größe, weil die Mindestlänge der Balken (_min_bar) davon abhängt
+        shown = (tuple(self._fig.bbox.size), stats.total, stats.grades, stats.methods, stats.flags, stats.trend)
+        if shown == self._charts_shown:
+            return
+        self._charts_shown = shown
+        self._last_chart_draw = time.monotonic()
+        self._chart_background = None  # bis zum Neuzeichnen keine Hover-Hervorhebung auf dem alten Bild
+        self._set_chart_hover(None)
         self._chart_actions = {}
         self._draw_grades(stats)
         self._draw_methods(stats)
@@ -2633,6 +2705,13 @@ class LogAnalyzerApp(ctk.CTk):
     def _no_data(ax, text: str = "Keine Daten"):
         ax.text(0.5, 0.5, text, ha="center", va="center", transform=ax.transAxes, color=TXT_LIGHT, fontsize=10)
         ax.set_axis_off()
+
+    @staticmethod
+    def _min_bar(ax, limit: float, longest: float, horizontal: bool = False) -> float:
+        """Kleinste Balkenlänge, die auf einer Achse von 0 bis limit MIN_BAR_PT lang ist (höchstens longest)."""
+        box = ax.get_window_extent()
+        pixels = MIN_BAR_PT * ax.figure.dpi / 72
+        return min(longest, limit * pixels / max(box.width if horizontal else box.height, 1.0))
 
     def _new_chart(self, ax, title: str):
         ax.clear()
@@ -2671,9 +2750,13 @@ class LogAnalyzerApp(ctk.CTk):
             return
         names = [name for name, _ in items]
         counts = [count for _, count in items]
-        bars = ax.bar(names, counts, color=[METHOD_COLORS.get(name, TXT_LIGHT) for name in names], width=0.55)
+        limit = max(counts) * 1.18  # oben Platz für die Zahlen
+        floor = self._min_bar(ax, limit, max(counts))
+        # kleine Balken (z.B. 1 neben 2.000) anklickbar groß zeichnen; die Zahl darüber bleibt die echte Anzahl
+        bars = ax.bar(names, [max(count, floor) for count in counts],
+                      color=[METHOD_COLORS.get(name, TXT_LIGHT) for name in names], width=0.55)
         ax.bar_label(bars, labels=[_fmt_int(c) for c in counts], padding=3, fontsize=9, color=TXT_MID)
-        ax.margins(y=0.18)
+        ax.set_ylim(0, limit)
         self._style_axis(ax)
         for bar, name in zip(bars, names):
             self._chart_actions[bar] = ("method", name)
@@ -2704,7 +2787,8 @@ class LogAnalyzerApp(ctk.CTk):
             rate_ax.spines[side].set_visible(False)
         rate_ax.spines["right"].set_color(BORDER)
         step = max(1, -(-len(x) // 6))
-        ax.set_xticks(x[::step], trend.labels[::step])
+        ticks = x[(len(x) - 1) % step::step]  # vom letzten Balken (jetzt) aus beschriften
+        ax.set_xticks(ticks, [trend.labels[i] for i in ticks])
         self._style_axis(ax)
         ax.tick_params(axis="x", labelsize=8)
         ax.legend(handles=[ok_bars, fail_bars, rate_line], loc="upper left", ncols=3, fontsize=8, frameon=False,
@@ -2719,9 +2803,11 @@ class LogAnalyzerApp(ctk.CTk):
             return
         names = [name for name, _ in reversed(items)]
         counts = [count for _, count in reversed(items)]
-        bars = ax.barh(names, counts, color=WARN, height=0.55)
+        limit = max(counts) * 1.2  # rechts Platz für die Zahlen
+        floor = self._min_bar(ax, limit, max(counts), horizontal=True)
+        bars = ax.barh(names, [max(count, floor) for count in counts], color=WARN, height=0.55)
         ax.bar_label(bars, labels=[_fmt_int(c) for c in counts], padding=3, fontsize=8, color=TXT_MID)
-        ax.margins(x=0.2)
+        ax.set_xlim(0, limit)
         self._style_axis(ax, grid_axis="x")
         ax.tick_params(axis="y", labelsize=8)
         for bar, name in zip(bars, names):
