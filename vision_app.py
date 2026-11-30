@@ -7,7 +7,8 @@ des Reiters (Front: 9500, Back: 9501, ...). Protokoll: "+" → STX <Code> CR LF 
 Kameras heißen nach Anlage und Position, z.B. „Kamera APS4-Front“. Die Anlage wählt man oben rechts aus den Unterordnern
 von plants_dir (U:\\WET-APS); Scan-Logs und Bilder liegen in <plants_dir>\\<Anlage>\\DataMatrixReader.
 Streams, die beim Beenden oder bei einem Absturz liefen, starten beim nächsten Programmstart automatisch und warten
-notfalls, bis die Kamera erreichbar ist; bricht die Verbindung ab, wird ohne Limit neu verbunden.
+notfalls, bis die Kamera erreichbar ist; bricht die Verbindung ab, wird ohne Limit neu verbunden, auch wenn nur die
+Steuerverbindung abbricht und noch Bilder kommen (Belichtung und Gain lassen sich dann nicht mehr setzen).
 Start über Start_DataDetector.bat (launcher.py) oder den Windows-Autostart (Schalter im Startfenster); der Watchdog
 startet die App nach einem Absturz neu.
 """
@@ -127,6 +128,8 @@ DEFAULT_TCP_PORT = 9500          # Front; jede weitere Kamera einen Port höher 
 DEFAULT_CAMERA_SLOTS = 2
 RETRY_DELAY_S = 5.0              # Kamera nicht erreichbar: erste Minute alle 5 s neu versuchen,
 RETRY_DELAY_LONG_S = 30.0        # danach alle 30 s (weniger Log-Einträge), aber ohne aufzugeben
+RECONNECT_RELAPSE_S = 60.0       # Steuerverbindung so kurz nach einer Wiederverbindung wieder weg: erst nach 30 s neu
+PARAM_ERROR_LOG_INTERVAL_S = 600.0  # Belichtung/Gain nicht setzbar: erster Fehler ins Log, danach höchstens alle 10 min
 LOG_DRIVE_WAIT_S = 60.0          # Autostart nach dem Hochfahren: so lange auf das Log-Laufwerk (z. B. U:) warten
 IMAGE_PURGE_INTERVAL_MS = 3600_000  # stündlich Bilder löschen, deren Scan älter als die Aufbewahrungsdauer ist
 TRAINING_DIR = "training_data"
@@ -297,9 +300,35 @@ def _count(seq) -> int:
     return seq.size() if hasattr(seq, 'size') else len(seq)
 
 
+def _is_connection_error(error: Exception) -> bool:
+    """IO-Fehler von IDS peak (PEAK_RETURN_CODE_IO, z. B. „Remote device is detached!“): Steuerverbindung weg."""
+    return IDS_AVAILABLE and (isinstance(error, ids_peak.IOException) or "PEAK_RETURN_CODE_IO" in str(error))
+
+
+def _clock(timestamp: float) -> str:
+    """Zeitpunkt fürs Log, z.B. 26.11. 14:03:12."""
+    return time.strftime("%d.%m. %H:%M:%S", time.localtime(timestamp))
+
+
+_ACCESS_STATUS_NAMES = ("ReadWrite", "ReadOnly", "NoAccess", "Busy", "OpenReadWrite", "OpenReadOnly")
+
+
+def _access_status(desc) -> str:
+    """Zugriffsstatus einer gefundenen Kamera fürs Log: Busy = anderes Programm, OpenReadWrite = hier schon geöffnet."""
+    try:
+        status = desc.AccessStatus()
+    except Exception as e:
+        return f"unbekannt ({e})"
+    return next((name for name in _ACCESS_STATUS_NAMES
+                 if status == getattr(ids_peak, f"DeviceAccessStatus_{name}", None)), str(status))
+
+
 def _ip_to_int(ip: str) -> int:
     """IPv4-Adresse als 32-Bit-Integer (GigE Vision Standard)."""
     return struct.unpack("!I", socket.inet_aton(ip))[0]
+
+
+_UNICAST_LOGGED: set[tuple[str, str]] = set()  # (Kamera-IP, Interface) schon im Log: sonst ~10 Zeilen je Reconnect
 
 
 def _register_unicast_ip(dm, camera_ip: str) -> None:
@@ -324,7 +353,9 @@ def _register_unicast_ip(dm, camera_ip: str) -> None:
                     if nodemap.HasNode("GevDiscoveryUnicastIPAddressToAdd"):
                         nodemap.FindNode("GevDiscoveryUnicastIPAddressToAdd").SetValue(ip_int)
                         nodemap.FindNode("GevDiscoveryUnicastIPAddressAdd").Execute()
-                        logger.info(f"Unicast-IP {camera_ip} für Interface '{iface_name}' registriert.")
+                        log = logger.debug if (camera_ip, iface_name) in _UNICAST_LOGGED else logger.info
+                        _UNICAST_LOGGED.add((camera_ip, iface_name))
+                        log(f"Unicast-IP {camera_ip} für Interface '{iface_name}' registriert.")
             except Exception as e_iface:
                 logger.warning(f"Unicast-Setup auf '{iface_name}' fehlgeschlagen: {e_iface}")
 
@@ -357,7 +388,8 @@ class IDSFrameGrabber:
     Konvertiert Monochrom-Rohdaten automatisch zu BGR8 für OpenCV-Kompatibilität.
     Die IDS-Bibliothek wird einmal pro Programm initialisiert (main).
     """
-    def __init__(self):
+    def __init__(self, log_name: str = "Kamera"):
+        self.log_name = log_name  # Präfix der Log-Meldungen, z.B. APS5-Back
         self.frame = None
         self.running = False
         self._lock = threading.Lock()
@@ -369,6 +401,9 @@ class IDSFrameGrabber:
         self.model_name = ""
         self.serial = ""
         self.last_frame_time = time.time()  # Zeitstempel des letzten erfolgreichen Frames
+        # Steuerverbindung weg (IO-Fehler beim Setzen von Belichtung/Gain), auch wenn noch Bilder kommen → Reconnect
+        self.connection_error: str | None = None
+        self._param_errors: dict[str, dict] = {}  # Parameter, der sich gerade nicht setzen lässt → Fehlerzähler
 
         # --- Auto-Exposure Regelschleife (immer aktiv) ---
         self.auto_exposure_enabled = True
@@ -424,7 +459,7 @@ class IDSFrameGrabber:
                 devices = dm.Devices()
                 dev_count = _count(devices)
                 if dev_count == 0:
-                    logger.error("Keine IDS-Kamera gefunden!")
+                    logger.error(f"[{self.log_name}] Keine IDS-Kamera gefunden!")
                     return False
 
                 desc = None
@@ -433,27 +468,34 @@ class IDSFrameGrabber:
                     for idx in range(dev_count):
                         if devices[idx].SerialNumber() == target_serial:
                             desc = devices[idx]
-                            logger.info(f"Ziel-Kamera gewählt: {desc.ModelName()} (S/N: {target_serial})")
+                            logger.info(f"[{self.log_name}] Ziel-Kamera gewählt: {desc.ModelName()} "
+                                        f"(S/N: {target_serial}, Zugriff: {_access_status(desc)})")
                             break
                     if desc is None:
-                        logger.error(f"Kamera S/N {target_serial} nicht gefunden!")
+                        logger.error(f"[{self.log_name}] Kamera S/N {target_serial} nicht gefunden!")
                         return False
                 else:
                     for idx in range(dev_count):
                         if devices[idx].IsOpenable():
                             desc = devices[idx]
-                            logger.info(f"Erste freie Kamera gewählt: {desc.ModelName()} (S/N: {desc.SerialNumber()})")
+                            logger.info(f"[{self.log_name}] Erste freie Kamera gewählt: {desc.ModelName()} "
+                                        f"(S/N: {desc.SerialNumber()})")
                             break
                     if desc is None:
-                        logger.error("Keine freie IDS-Kamera gefunden!")
+                        logger.error(f"[{self.log_name}] Keine freie IDS-Kamera gefunden!")
                         return False
 
                 self.model_name = desc.ModelName()
                 self.serial = desc.SerialNumber()
 
                 self._device = desc.OpenDevice(ids_peak.DeviceAccessType_Control)
-                self._nodemap = self._device.RemoteDevice().NodeMaps()[0]
-                self._ds = self._device.DataStreams()[0].OpenDataStream()
+                nodemaps = self._device.RemoteDevice().NodeMaps()
+                streams = self._device.DataStreams()
+                if _count(nodemaps) == 0 or _count(streams) == 0:  # sonst nur „index out of range“
+                    missing = "NodeMap" if _count(nodemaps) == 0 else "DataStream"
+                    raise RuntimeError(f"Kamera geöffnet, aber ohne {missing} (keine Steuerverbindung zur Kamera)")
+                self._nodemap = nodemaps[0]
+                self._ds = streams[0].OpenDataStream()
 
                 payload = self._nodemap.FindNode("PayloadSize").Value()
                 buf_count = max(self._ds.NumBuffersAnnouncedMinRequired(), 3)
@@ -472,7 +514,10 @@ class IDSFrameGrabber:
             self._thread.start()
             return True
         except Exception as e:
-            logger.error(f"IDS Kamera Start fehlgeschlagen: {e}")
+            # halb geöffnete Kamera gleich freigeben, sonst bleibt sie in diesem Programm belegt
+            problems = self._release()
+            note = f" (Freigabe unvollständig: {'; '.join(problems)})" if problems else ""
+            logger.error(f"[{self.log_name}] IDS Kamera Start fehlgeschlagen: {e}{note}")
             return False
 
     def _grab_loop(self):
@@ -571,28 +616,53 @@ class IDSFrameGrabber:
             logger.debug(f"Auto-Exposure Fehler: {e}")
 
     def set_exposure(self, exposure_us: float):
-        """Belichtungszeit in Mikrosekunden setzen (live)."""
-        try:
-            node = self._nodemap.FindNode("ExposureTime")
-            val = min(max(exposure_us, node.Minimum()), node.Maximum())
-            node.SetValue(val)
+        """Belichtungszeit in Mikrosekunden setzen (live); bei einem Fehler bleibt der zuletzt gesetzte Wert."""
+        val = self._set_float("ExposureTime", exposure_us, "Belichtungszeit")
+        if val is not None:
             self.exposure_us = val
             logger.debug(f"Belichtungszeit gesetzt: {val:.0f} us")
-        except Exception as e:
-            self.exposure_us = exposure_us
-            logger.warning(f"Belichtungszeit konnte nicht gesetzt werden: {e}")
 
     def set_gain(self, gain: float):
-        """Gain (Verstärkung) setzen (live)."""
-        try:
-            node = self._nodemap.FindNode("Gain")
-            val = min(max(gain, node.Minimum()), node.Maximum())
-            node.SetValue(val)
+        """Gain (Verstärkung) setzen (live); bei einem Fehler bleibt der zuletzt gesetzte Wert."""
+        val = self._set_float("Gain", gain, "Gain")
+        if val is not None:
             self.gain = val
             logger.debug(f"Gain gesetzt: {val:.2f}")
+
+    def _set_float(self, node_name: str, value: float, label: str) -> float | None:
+        """Schreibt einen Float-Parameter, begrenzt auf den Bereich der Kamera → gesetzter Wert, bei Fehler None."""
+        try:
+            node = self._nodemap.FindNode(node_name)
+            val = min(max(value, node.Minimum()), node.Maximum())
+            node.SetValue(val)
         except Exception as e:
-            self.gain = gain
-            logger.warning(f"Gain konnte nicht gesetzt werden: {e}")
+            self._param_failed(label, e)
+            return None
+        failed = self._param_errors.pop(label, None)
+        if failed is not None:
+            logger.info(f"[{self.log_name}] {label} lässt sich wieder setzen "
+                        f"(seit {_clock(failed['since'])} {failed['count']} Fehlversuche).")
+        return val
+
+    def _param_failed(self, label: str, error: Exception):
+        """
+        Die Belichtungsregelung versucht es mit jedem Bild erneut (bis 25×/s): nur der erste Fehler kommt ins Log,
+        danach höchstens alle 10 min eine Zusammenfassung, sonst überschreiben die Meldungen in kurzer Zeit das
+        ganze Log. Ein IO-Fehler heißt, die Steuerverbindung zur Kamera ist weg (auch wenn noch Bilder kommen).
+        """
+        if self.connection_error is None and _is_connection_error(error):
+            self.connection_error = f"{label} nicht setzbar: {error}"
+        now = time.time()
+        failed = self._param_errors.get(label)
+        if failed is None:
+            self._param_errors[label] = {"since": now, "count": 1, "logged": now}
+            logger.warning(f"[{self.log_name}] {label} konnte nicht gesetzt werden: {error}")
+            return
+        failed["count"] += 1
+        if now - failed["logged"] >= PARAM_ERROR_LOG_INTERVAL_S:
+            failed["logged"] = now
+            logger.warning(f"[{self.log_name}] {label} konnte seit {_clock(failed['since'])} "
+                           f"{failed['count']}-mal nicht gesetzt werden, zuletzt: {error}")
 
     def stop(self):
         self.running = False
@@ -602,32 +672,65 @@ class IDSFrameGrabber:
             pass
         if self._thread:
             self._thread.join(timeout=2)
-        try:
-            self._nodemap.FindNode("AcquisitionStop").Execute()
-        except Exception:
-            pass
-        try:
-            self._ds.StopAcquisition(ids_peak.AcquisitionStopMode_Default)
-        except Exception:
-            pass
-        try:
-            if self._nodemap.HasNode("TLParamsLocked"):
-                self._nodemap.FindNode("TLParamsLocked").SetValue(False)
-        except Exception:
-            pass
-        try:
-            self._ds.Flush(ids_peak.DataStreamFlushMode_DiscardAll)
-            for b in self._buffers:
-                self._ds.RevokeBuffer(b)
-        except Exception:
-            pass
+        problems = self._release()
+        self.frame = None
+        if problems:
+            logger.warning(f"[{self.log_name}] IDS Kamera {self.serial} geschlossen, Freigabe unvollständig: "
+                           f"{'; '.join(problems)}")
+        else:
+            logger.info(f"[{self.log_name}] IDS Kamera {self.serial} sauber geschlossen.")
+
+    def _release(self) -> list[str]:
+        """
+        Aufnahme stoppen, alle Buffer zurücknehmen und die Verweise auf Gerät und Datenstrom lösen → Fehler dabei.
+        IDS peak hat kein Close(): die Kamera wird erst ohne Verweise frei, sonst scheitert jeder Reconnect.
+        Ohne Steuerverbindung scheitern AcquisitionStop und TLParamsLocked erwartungsgemäß und zählen nicht.
+        """
+        problems = []
+        nodemap, ds = self._nodemap, self._ds
+        if nodemap is not None:
+            try:
+                nodemap.FindNode("AcquisitionStop").Execute()
+            except Exception:
+                pass
+        if ds is not None:
+            try:
+                grabbing = ds.IsGrabbing()
+            except Exception:
+                grabbing = True
+            if grabbing:
+                try:
+                    ds.StopAcquisition(ids_peak.AcquisitionStopMode_Default)
+                except Exception:
+                    try:
+                        ds.StopAcquisition(ids_peak.AcquisitionStopMode_Kill)
+                    except Exception as e:
+                        problems.append(f"StopAcquisition: {e}")
+        if nodemap is not None:
+            try:
+                if nodemap.HasNode("TLParamsLocked"):
+                    nodemap.FindNode("TLParamsLocked").SetValue(False)
+            except Exception:
+                pass
+        if ds is not None:
+            try:
+                ds.Flush(ids_peak.DataStreamFlushMode_DiscardAll)
+            except Exception as e:
+                problems.append(f"Flush: {e}")
+            try:
+                buffers = list(ds.AnnouncedBuffers())
+            except Exception:
+                buffers = list(self._buffers)
+            for buf in buffers:  # einzeln: ein Fehler darf die übrigen Buffer nicht festhalten
+                try:
+                    ds.RevokeBuffer(buf)
+                except Exception as e:
+                    problems.append(f"RevokeBuffer: {e}")
         self._buffers.clear()
-        # IDS peak hat kein Close(): die Kamera wird erst ohne Verweise frei, sonst scheitert jeder Reconnect
         self._ds = None
         self._nodemap = None
         self._device = None
-        self.frame = None
-        logger.info(f"IDS Kamera {self.serial} sauber geschlossen.")
+        return problems
 
 
 class CameraPanel(ctk.CTkFrame):
@@ -1073,10 +1176,14 @@ class CameraPanel(ctk.CTkFrame):
             self.after(0, self._on_stream_error, str(e))
 
     def _open_camera(self, serial: str | None) -> IDSFrameGrabber | None:
-        grabber = IDSFrameGrabber()
+        grabber = IDSFrameGrabber(self.cam_name)
         if not grabber.start(target_serial=serial, camera_ips=self.app.camera_ips):
             return None
         self._configure_grabber(grabber)
+        if grabber.connection_error:  # geöffnet, aber nicht steuerbar: als Fehlversuch werten (mit Wartezeit)
+            logger.error(f"[{self.cam_name}] Kamera nicht steuerbar ({grabber.connection_error}).")
+            grabber.stop()
+            return None
         return grabber
 
     def _new_scan_logger(self, wait_s: float) -> ScanLogger:
@@ -1089,6 +1196,8 @@ class CameraPanel(ctk.CTkFrame):
         """Nach einem Anlagenwechsel: neuer Kameraname; ein laufendes Scan-Log zieht in den Ordner der neuen Anlage."""
         self.cam_name = self.app.camera_full_name(self._slot)
         self.header_label.configure(text=f"Kamera {self.cam_name}")
+        if self.grabber is not None:
+            self.grabber.log_name = self.cam_name
         if self.scan_logger is not None or self._connecting:
             threading.Thread(target=self._reopen_scan_logger, daemon=True).start()
 
@@ -1550,24 +1659,33 @@ class CameraPanel(ctk.CTkFrame):
         prev_time = time.time()
         _reconnect_logged = False  # Verhindert Log-Spam bei Kamera-Ausfall
         reconnect_attempts = 0
+        reconnected_at = 0.0
         self._reset_auto_scan()  # Stellen aus einem früheren Stream gelten nicht mehr
 
         while not stop.is_set():
             try:
                 # --- Kamera-Ausfallschutz: Auto-Reconnect (W3) ---
-                is_disconnected = False
-                if self.grabber is None:
-                    is_disconnected = True
+                # auch ohne Steuerverbindung: dann kommen evtl. noch Bilder, Belichtung und Gain lassen sich aber
+                # nicht mehr setzen (IDS: „Remote device is detached!“) und die Kamera erholt sich nicht von selbst
+                grabber = self.grabber
+                if grabber is None:
+                    lost = "keine Kamera"
+                elif grabber.connection_error:
+                    lost = f"Steuerverbindung weg, {grabber.connection_error}"
+                elif time.time() - grabber.last_frame_time > 5.0:
+                    lost = "seit 5 s kein Bild"
                 else:
-                    time_since_frame = time.time() - self.grabber.last_frame_time
-                    if time_since_frame > 5.0:
-                        is_disconnected = True
+                    lost = None
 
-                if is_disconnected:
+                if lost:
+                    relapse = False
                     if not _reconnect_logged:
-                        logger.warning(f"[{self.cam_name}] Kamera: Verbindung verloren oder kein Frame. Starte Auto-Reconnect...")
+                        logger.warning(f"[{self.cam_name}] Kamera: Verbindung verloren ({lost}). Starte Auto-Reconnect...")
                         self.after(0, lambda: self._set_status("Kamera getrennt. Wiederverbindung...", WARN))
                         _reconnect_logged = True
+                        # Steuerverbindung kurz nach der Wiederverbindung schon wieder weg: keine Reconnect-Schleife
+                        relapse = (grabber is not None and bool(grabber.connection_error)
+                                   and time.time() - reconnected_at < RECONNECT_RELAPSE_S)
                     
                     # Alten Grabber stoppen
                     if self.grabber is not None:
@@ -1576,7 +1694,9 @@ class CameraPanel(ctk.CTkFrame):
                         except Exception:
                             pass
                         self.grabber = None
-                    
+
+                    if relapse and stop.wait(RETRY_DELAY_LONG_S):
+                        break
                     reconnect_attempts += 1
                     logger.info(f"[{self.cam_name}] Kamera Reconnect-Versuch {reconnect_attempts}...")
                     
@@ -1590,6 +1710,7 @@ class CameraPanel(ctk.CTkFrame):
                         self.after(0, lambda: self._set_status("● LIVE (wiederverbunden)", SUCCESS))
                         _reconnect_logged = False
                         reconnect_attempts = 0
+                        reconnected_at = time.time()
                     else:
                         # Nicht aufgeben: nach Stromausfall oder Netzwerkstörung ist die Kamera evtl. erst viel später zurück
                         stop.wait(_retry_delay(reconnect_attempts))

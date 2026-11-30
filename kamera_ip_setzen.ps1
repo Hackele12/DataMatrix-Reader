@@ -75,8 +75,8 @@ if (-not $ipConfig) {
     exit 1
 }
 
-Write-Host "Gefundene IDS-Kameras (MAC-Adresse in der ersten Spalte):"
-& $ipConfig --list-devices
+Write-Host "Netzwerkkarten dieses PCs (Typ I) und gefundene IDS-Kameras mit MAC- und aktueller IP-Adresse:"
+& $ipConfig --list-all
 Write-Host ""
 
 $Mac = Read-Value "MAC-Adresse der Kamera (z.B. 00:1b:a2:xx:xx:xx)" $Mac `
